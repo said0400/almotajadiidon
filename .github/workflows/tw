@@ -1,0 +1,16 @@
+أريد منك تعديل كود `main.py` وملف `.github/workflows/generate_reel.yml` لإضافة ميزة "وضع اختبار الـ Webhook فقط" (TEST_WEBHOOK_ONLY) لتوفير رصيد Cloudflare API أثناء اختبار الربط مع Make.com:
+
+1. في ملف `main.py`:
+   - أضف قراءة متغير بيئي باسم `TEST_WEBHOOK_ONLY = os.environ.get("TEST_WEBHOOK_ONLY", "0") == "1"`.
+   - عندما يكون `TEST_WEBHOOK_ONLY` مفعّلاً (`True`):
+     * لا تتصل بـ Cloudflare API نهائياً لتوليد الصور.
+     * بدلاً من ذلك، أنشئ صوراً تجريبية سوداء أو داكنة سريعة محلياً باستخدام مكتبة `Pillow` (`Image.new("RGB", (1080, 1920), (15, 20, 30))`) لكل مشهد في أقل من ثانية.
+     * أكمل باقي خطوات المونتاج العادية (النصوص، الصوت، الغلاف `cover.jpg`، والفيديو النهائي `reel.mp4`) وأرسلها بالكامل (ملف الفيديو + ملف صورة الغلاف + الوصف `caption` + رقم الفيديو `video_id`) إلى `MAKE_WEBHOOK_URL` بنفس الهيكل الحقيقي تماماً ليتعرف Make.com على بنية البيانات.
+     * **مهم جداً:** في وضع `TEST_WEBHOOK_ONLY`، لا تقم بتحديث ملف `progress.txt` (اترك الرقم كما هو حتى لا يضيع الفيديو الحقيقي الأول).
+   - عندما يكون `TEST_WEBHOOK_ONLY` غير مفعّل (`False` / `"0"`): يعمل الكود بشكل طبيعي 100% بتوليد الصور من Cloudflare وتحديث `progress.txt`.
+
+2. في ملف `.github/workflows/generate_reel.yml`:
+   - أضف خيار إدخال يدوي في قسم `workflow_dispatch` باسم `test_webhook_only` (من نوع `boolean` وقيمته الافتراضية `false`)، ومرره إلى `main.py` عبر المتغير البيئي:
+     `TEST_WEBHOOK_ONLY: ${{ github.event.inputs.test_webhook_only == 'true' && '1' || '0' }}`
+
+اكتب لي الآن التعديلات الكاملة للملفين جاهزة للنسخ المباشر.
