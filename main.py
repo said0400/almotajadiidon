@@ -69,6 +69,8 @@ MIN_SCENE = 2.4
 MAX_SCENE = 4.3
 FADE_IN = 0.25
 FADE_OUT = 0.2
+TRANSITION = 0.5                    # مدة الذوبان بين المشاهد (ثانية) — زِدها لإبطاء الانتقال
+TRANSITION_FRAMES = int(round(TRANSITION * FPS))
 LOOP_BLEND = 0.4                    # مدة الذوبان من آخر مشهد إلى أول إطار (حلقة بلا شاشة سوداء)
 
 # --- Ken Burns ---
@@ -87,11 +89,14 @@ MAX_BLOCK_H = 820
 TEXT_CENTER_Y = 0.50                # مركز كتلة النص (نسبة من الارتفاع)
 # المشاهد 2+: الكلمات التي قبل النقطتين (:) تُلوَّن بالأصفر والباقي أبيض
 YELLOW = (255, 225, 40)             # أصفر ساطع لعبارة المتابعة فوق الأحمر
-OUTRO_TEXT = ("إذا كنت مهتمًا بخفايا علم النفس وأسرار البشر، فأنصحك بمتابعتي… "
-              "هنا ستكتشف ما لا يراه الآخرون.")      # (الإيموجي لا يُرسم داخل الفيديو؛ ضعه في الوصف)
+# كل سطر من الأسطر التالية يبدأ في سطر جديد (الإيموجي لا يُرسم داخل الفيديو؛ ضعه في الوصف)
+OUTRO_TEXT = ("إذا كنت مهتمًا بخفايا علم النفس\n"
+              "وأسرار البشر،\n"
+              "فأنصحك بمتابعتي…\n"
+              "هنا ستكتشف ما لا يراه الآخرون.")
 OUTRO_YELLOW_PHRASE = "فأنصحك بمتابعتي"
-OUTRO_FONT_SIZE = 74
-OUTRO_TEXT_W = 800
+OUTRO_FONT_SIZE = 66
+OUTRO_TEXT_W = 900
 OUTRO_PAD_X = 64
 OUTRO_PAD_Y = 62
 OUTRO_RADIUS = 52
@@ -114,7 +119,7 @@ DUST_BLEND_MODE = os.getenv("DUST_BLEND_MODE", "screen").strip() or "screen"
 MUSIC_VOLUME = 0.32
 MUSIC_FADE_IN = 0.2                 # تلاشٍ قصير جداً عند البداية والنهاية كي لا يُسمع قطع عند التكرار
 MUSIC_FADE_OUT = 0.6
-SFX_VOLUME = 0.5                    # 50% من مستوى المؤثر الأصلي
+SFX_VOLUME = 0.1                    # 10% من مستوى المؤثر الأصلي (الـ Ducking لا يتأثر بهذا الرقم)
 SFX_MAX_LEN = 2.0                   # أقصى طول لمقطع المؤثر (ثانية)
 SFX_OFFSET_MS = 0                   # إزاحة المؤثر عن لحظة الانتقال (بالميلي ثانية)
 DUCK_THRESHOLD = 0.03
@@ -324,7 +329,8 @@ PUNCT = "،,.…!؟?:؛;\"'«»()"
 
 def strip_emoji(text):
     """الإيموجي لا يوجد في الخط العربي فيظهر مربعاً، لذلك يُحذف من النص المرسوم."""
-    return re.sub(r"\s+", " ", EMOJI_RE.sub("", text)).strip()
+    text = EMOJI_RE.sub("", text)
+    return "\n".join(re.sub(r"[ \t\r]+", " ", ln).strip() for ln in text.split("\n")).strip()
 
 
 def make_tokens(text, kind):
@@ -426,11 +432,14 @@ def build_text_layer(text, kind, out_path):
     while True:
         font = load_font(size)
         space = max(font.getlength(" "), size * 0.25)
-        tokens = make_tokens(text, kind)
-        for t in tokens:
-            t["disp"] = shape(t["text"])
-            t["w"] = font.getlength(t["disp"])
-        lines = wrap_tokens(tokens, space, max_w)
+        paragraphs = text.split("\n") if kind == "outro" else [text]
+        lines = []
+        for para in paragraphs:
+            toks = make_tokens(para, kind)
+            for t in toks:
+                t["disp"] = shape(t["text"])
+                t["w"] = font.getlength(t["disp"])
+            lines += wrap_tokens(toks, space, max_w)
         line_h = int(size * LINE_SPACING)
         block_h = line_h * len(lines)
         if block_h <= MAX_BLOCK_H or size <= MIN_FONT_SIZE:
@@ -556,16 +565,17 @@ def ken_burns(k, n, mode=None):
     return f"zoompan=z='{z}':x='{x}':y='{y}':d={n}:s={W}x{H}:fps={FPS}"
 
 
-def render_scene(k, bg_path, txt_path, frames, out_path, loop_frame=None, mode=None):
+def render_scene(k, bg_path, txt_path, frames, out_path, loop_frame=None, mode=None, nominal=None):
     """loop_frame: أول إطار من الفيديو؛ يُذاب فيه آخر مشهد ليتطابق الإطار الأخير مع الأول."""
-    d = frames / FPS
+    d = frames / FPS                              # الطول الفعلي (قد يتضمن ذيلاً للذوبان)
+    d_nom = (nominal or frames) / FPS             # المدة الأصلية للمشهد
     fo = LOOP_BLEND if loop_frame else FADE_OUT
     fg = (
         f"[0:v]{ken_burns(k, frames, mode)},"
         f"eq=contrast=1.08:saturation=1.12:gamma=0.98,"
         f"vignette=angle=PI/4,format=yuv420p[bg];"
         f"[1:v]format=rgba,fade=t=in:st=0:d={FADE_IN}:alpha=1,"
-        f"fade=t=out:st={d - fo:.3f}:d={fo}:alpha=1[tx];"
+        f"fade=t=out:st={d_nom - fo:.3f}:d={fo}:alpha=1[tx];"
     )
     cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
            "-i", bg_path,
@@ -586,12 +596,25 @@ def render_scene(k, bg_path, txt_path, frames, out_path, loop_frame=None, mode=N
                "-pix_fmt", "yuv420p", "-an", out_path])
 
 
-def concat_clips(clips, out_path):
-    lst = WORK_DIR / "concat.txt"
-    lst.write_text("".join(f"file '{Path(c).resolve().as_posix()}'\n" for c in clips),
-                   encoding="utf-8")
-    run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-         "-f", "concat", "-safe", "0", "-i", lst, "-c", "copy", out_path])
+def join_clips(clips, frames_list, out_path):
+    """يضم المشاهد بذوبان ناعم (xfade). كل مقطع (عدا الأخير) أطول بمقدار TRANSITION،
+    فتبقى لحظات بداية المشاهد والمدة الكلية كما هي تماماً."""
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
+    for c in clips:
+        cmd += ["-i", c]
+    if len(clips) == 1:
+        run(cmd + ["-c", "copy", out_path])
+        return
+    parts, prev, start = [], "[0:v]", 0.0
+    for i in range(1, len(clips)):
+        start += frames_list[i - 1] / FPS
+        label = f"[x{i}]" if i < len(clips) - 1 else "[vout]"
+        parts.append(f"{prev}[{i}:v]xfade=transition=fade:duration={TRANSITION}:"
+                     f"offset={start:.4f}{label}")
+        prev = label
+    run(cmd + ["-filter_complex", ";".join(parts), "-map", prev, "-r", FPS,
+               "-c:v", "libx264", "-preset", "medium", "-crf", "16",
+               "-pix_fmt", "yuv420p", "-an", out_path])
 
 
 def pick_files(folder, exts):
@@ -634,8 +657,7 @@ def compose_final(base, total, dust, music, sfx, boundaries, out_path):
         cmd += ["-i", sfx]
         s_idx = n_in
         n_in += 1
-        aparts.append(f"[{s_idx}:a]{stereo},atrim=0:{SFX_MAX_LEN},asetpts=PTS-STARTPTS,"
-                      f"volume={SFX_VOLUME}[sfxsrc]")
+        aparts.append(f"[{s_idx}:a]{stereo},atrim=0:{SFX_MAX_LEN},asetpts=PTS-STARTPTS[sfxsrc]")
         if k > 1:
             aparts.append(f"[sfxsrc]asplit={k}" + "".join(f"[s{j}]" for j in range(k)))
         else:
@@ -649,7 +671,9 @@ def compose_final(base, total, dust, music, sfx, boundaries, out_path):
         aparts.append("[sil]" + "".join(f"[e{j}]" for j in range(k)) +
                       f"amix=inputs={k + 1}:duration=longest:normalize=0,"
                       f"atrim=0:{total:.3f}[sfxfull]")
-        aparts.append("[sfxfull]asplit=2[sc][sfxmix]")
+        # الـ Ducking يعتمد على المؤثر بمستواه الأصلي، والمسموع منه فقط يُخفض إلى SFX_VOLUME
+        aparts.append("[sfxfull]asplit=2[sc][sfxraw]")
+        aparts.append(f"[sfxraw]volume={SFX_VOLUME}[sfxmix]")
         aparts.append(f"[music][sc]sidechaincompress=threshold={DUCK_THRESHOLD}:ratio={DUCK_RATIO}:"
                       f"attack={DUCK_ATTACK_MS}:release={DUCK_RELEASE_MS}:makeup=1[ducked]")
         aparts.append("[ducked][sfxmix]amix=inputs=2:duration=first:normalize=0,"
@@ -833,7 +857,9 @@ def main():
         build_text_layer(sc["text"], sc["kind"], txt_path)
         clip = WORK_DIR / f"scene_{k}.mp4"
         loop_frame = first_frame if k == len(plan) - 1 else None   # الختام يذوب في أول إطار
-        render_scene(k, sc["bg"], txt_path, frames, clip, loop_frame, sc["mode"])
+        extra = TRANSITION_FRAMES if k < len(plan) - 1 else 0     # ذيل للذوبان في المشهد التالي
+        render_scene(k, sc["bg"], txt_path, frames + extra, clip, loop_frame, sc["mode"],
+                     nominal=frames)
         if k == 0:
             first_frame = WORK_DIR / "first_frame.png"
             run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
@@ -851,7 +877,7 @@ def main():
     # 4) الدمج والصوت
     log("\n🎞️  الدمج النهائي (غبار + موسيقى + مؤثرات)...")
     base = WORK_DIR / "base.mp4"
-    concat_clips(clips, base)
+    join_clips(clips, frames_list, base)
     master = WORK_DIR / "master.mp4"
     compose_final(base, total, dust, music, sfx, boundaries, master)
 
