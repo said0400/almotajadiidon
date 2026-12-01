@@ -1,0 +1,776 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+أتمتة إنتاج ريلز علم النفس (1080x1920) ونشرها عبر Make.com
+
+الخطوات:
+  1. قراءة رقم الصف من progress.txt وسحب الصف من الجداول الثلاثة.
+  2. توليد صورة لكل مشهد عبر Cloudflare Workers AI (flux-1-schnell).
+  3. بناء طبقة نص شفافة مستقلة لكل مشهد (PNG RGBA).
+  4. مونتاج FFmpeg: Ken Burns + Color Grading + Vignette + النص + الغبار + الصوت.
+  5. حقن الغلاف داخل الفيديو وإرسال الفيديو والغلاف والوصف إلى Make.com.
+  6. تحديث progress.txt بعد نجاح الإرسال فقط.
+
+متغيرات البيئة:
+  CF_ACCOUNT_ID, CF_API_TOKEN, MAKE_WEBHOOK_URL   (من GitHub Secrets)
+  MAKE_MAX_PAYLOAD_MB   (اختياري، الافتراضي 5 = حد Make.com للـ Webhook)
+  DUST_BLEND_MODE       (اختياري، الافتراضي screen)
+  MOCK_IMAGES=1         (اختياري، للتجربة: صور وهمية بدون Cloudflare)
+  NO_UPLOAD=1           (اختياري، للتجربة: لا إرسال ولا تحديث للتقدم)
+"""
+
+import base64
+import io
+import math
+import os
+import random
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import arabic_reshaper
+import pandas as pd
+import requests
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
+
+try:
+    from bidi.algorithm import get_display
+except ImportError:  # إصدارات python-bidi الأحدث
+    from bidi import get_display
+
+# ----------------------------------------------------------------------------
+# الإعدادات العامة
+# ----------------------------------------------------------------------------
+ROOT = Path(__file__).resolve().parent
+TABLES_DIR = ROOT / "tables"
+ASSETS_DIR = ROOT / "assets"
+MUSIC_DIR = ROOT / "music"
+SFX_DIR = ROOT / "sfx"
+OUT_DIR = ROOT / "output"
+WORK_DIR = OUT_DIR / "work"
+PROGRESS_FILE = ROOT / "progress.txt"
+
+FONT_PATH = ASSETS_DIR / "font.ttf"
+DUST_PATH = ASSETS_DIR / "dust.mp4"
+
+W, H, FPS = 1080, 1920, 30
+BG_W, BG_H = W * 2, H * 2          # دقة الصورة قبل التحريك (لتقليل الاهتزاز)
+MAX_SCENES = 6
+
+# --- التوقيت ---
+HOOK_DURATION = 2.3                 # المشهد الأول ثابت
+WORD_SEC = 0.27
+BASE_SEC = 0.7
+MIN_SCENE = 2.4
+MAX_SCENE = 4.3
+FADE_IN = 0.25
+FADE_OUT = 0.2
+LOOP_BLEND = 0.4                    # مدة الذوبان من آخر مشهد إلى أول إطار (حلقة بلا شاشة سوداء)
+
+# --- Ken Burns ---
+ZOOM_AMOUNT = 0.14                  # مقدار التكبير/التصغير
+PAN_ZOOM = 1.18                     # التكبير الثابت أثناء الإزاحة الأفقية
+
+# --- النص ---
+GOLD = (255, 205, 75)
+WHITE = (255, 255, 255)
+HOOK_FONT_SIZE = 104
+BODY_FONT_SIZE = 80
+MIN_FONT_SIZE = 48
+LINE_SPACING = 1.5
+MAX_TEXT_W = 880
+MAX_BLOCK_H = 820
+TEXT_CENTER_Y = 0.50                # مركز كتلة النص (نسبة من الارتفاع)
+GOLD_LEAD_WORDS = 2                 # عدد الكلمات الذهبية في بداية كل نقطة (المشاهد 2+)
+STROKE = 3
+SHADOW_DX, SHADOW_DY, SHADOW_BLUR = 4, 7, 10
+BAR_COLOR = (255, 214, 10)          # الشريط الأصفر اللامع تحت العنوان
+BAR_CORE = (255, 238, 120)
+BAR_HEIGHT = 14
+BAR_GAP = 12
+BAR_GLOW_BLUR = 20
+GRAD_ALPHA = 0.72                   # أقصى عتامة للتدرج الأسود
+GRAD_PAD = 150
+GRAD_RAMP = 190
+
+# --- الغبار ---
+DUST_OPACITY = 0.28
+DUST_BLEND_MODE = os.getenv("DUST_BLEND_MODE", "screen").strip() or "screen"
+
+# --- الصوت ---
+MUSIC_VOLUME = 0.32
+MUSIC_FADE_IN = 0.2                 # تلاشٍ قصير جداً عند البداية والنهاية كي لا يُسمع قطع عند التكرار
+MUSIC_FADE_OUT = 0.6
+SFX_VOLUME = 1.0
+SFX_MAX_LEN = 2.0                   # أقصى طول لمقطع المؤثر (ثانية)
+SFX_OFFSET_MS = 0                   # إزاحة المؤثر عن لحظة الانتقال (بالميلي ثانية)
+DUCK_THRESHOLD = 0.03
+DUCK_RATIO = 6
+DUCK_ATTACK_MS = 20
+DUCK_RELEASE_MS = 600
+
+# --- الإرسال ---
+MAKE_MAX_MB = float(os.getenv("MAKE_MAX_PAYLOAD_MB", "5"))
+PAYLOAD_SAFETY = 0.92
+PAYLOAD_OVERHEAD = 30_000           # تقدير لحجم الحقول النصية والـ multipart
+AUDIO_KBPS = 192
+
+PROMPT_SUFFIX = ", vertical 9:16 aspect ratio, cinematic lighting, ultra detailed, no text, no watermark"
+CF_MODEL = "@cf/black-forest-labs/flux-1-schnell"
+
+MOCK_IMAGES = os.getenv("MOCK_IMAGES", "").strip() in ("1", "true", "yes")
+NO_UPLOAD = os.getenv("NO_UPLOAD", "").strip() in ("1", "true", "yes")
+
+EMPTY_MARKS = {"", "—", "–", "-", "--", "nan", "none", "null", "nat"}
+AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
+ARABIC_RE = re.compile(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]")
+
+
+def log(msg=""):
+    print(msg, flush=True)
+
+
+def fail(msg):
+    log(f"\n❌ {msg}")
+    sys.exit(1)
+
+
+# ----------------------------------------------------------------------------
+# قراءة التقدم والجداول
+# ----------------------------------------------------------------------------
+def read_progress():
+    if not PROGRESS_FILE.exists():
+        return 0
+    txt = PROGRESS_FILE.read_text(encoding="utf-8").strip()
+    return int(txt) if txt else 0
+
+
+def write_progress(value):
+    PROGRESS_FILE.write_text(str(value), encoding="utf-8")
+
+
+def find_table(name):
+    for ext in (".xlsx", ".csv"):
+        p = TABLES_DIR / f"{name}{ext}"
+        if p.exists():
+            return p
+    fail(f"لم أجد الجدول tables/{name}.xlsx أو tables/{name}.csv")
+
+
+def load_table(name):
+    path = find_table(name)
+    if path.suffix.lower() == ".csv":
+        last_err = None
+        for enc in ("utf-8-sig", "utf-8", "cp1256"):
+            try:
+                return pd.read_csv(path, dtype=str, encoding=enc)
+            except UnicodeDecodeError as e:
+                last_err = e
+        fail(f"تعذّر قراءة ترميز {path.name}: {last_err}")
+    return pd.read_excel(path, dtype=str)
+
+
+def norm_col(c):
+    return re.sub(r"[\s_\-]+", "", str(c)).translate(AR_DIGITS).lower()
+
+
+def find_scene_col(df, n):
+    targets = {norm_col(f"المشهد {n}"), norm_col(f"scene {n}")}
+    for c in df.columns:
+        if norm_col(c) in targets:
+            return c
+    return None
+
+
+def find_caption_col(df):
+    cands = {norm_col(x) for x in
+             ("الوصف", "الوصف والهاشتاغات", "وصف", "caption", "captions", "description")}
+    for c in df.columns:
+        if norm_col(c) in cands:
+            return c
+    return df.columns[0]
+
+
+def clean(v):
+    if v is None:
+        return ""
+    try:
+        if pd.isna(v):
+            return ""
+    except (TypeError, ValueError):
+        pass
+    s = str(v).replace("\u200f", "").replace("\u200e", "").strip()
+    return "" if s.lower() in EMPTY_MARKS else s
+
+
+def get_scenes(df_scripts, df_prompts, idx):
+    scenes = []
+    for n in range(1, MAX_SCENES + 1):
+        c_s = find_scene_col(df_scripts, n)
+        if c_s is None:
+            continue
+        text = clean(df_scripts.iloc[idx][c_s])
+        if not text:
+            continue
+        c_p = find_scene_col(df_prompts, n)
+        prompt = clean(df_prompts.iloc[idx][c_p]) if c_p is not None else ""
+        if not prompt:
+            fail(f"المشهد {n} في الصف {idx + 1} له نص لكن لا يوجد له برومبت في prompts.")
+        scenes.append({"n": n, "text": text, "prompt": prompt})
+    if not scenes:
+        fail(f"الصف {idx + 1} في scripts لا يحتوي أي مشهد.")
+    return scenes
+
+
+# ----------------------------------------------------------------------------
+# توليد الصور
+# ----------------------------------------------------------------------------
+def mock_image(n, out_path):
+    rnd = random.Random(n * 7919)
+    img = Image.new("RGB", (1024, 1024))
+    top = (rnd.randint(10, 90), rnd.randint(10, 90), rnd.randint(60, 160))
+    bot = (rnd.randint(80, 200), rnd.randint(20, 90), rnd.randint(20, 90))
+    px = img.load()
+    for y in range(1024):
+        t = y / 1023
+        c = tuple(int(top[i] * (1 - t) + bot[i] * t) for i in range(3))
+        for x in range(1024):
+            px[x, y] = c
+    d = ImageDraw.Draw(img)
+    for _ in range(14):
+        r = rnd.randint(40, 220)
+        x, y = rnd.randint(0, 1024), rnd.randint(0, 1024)
+        col = tuple(rnd.randint(60, 255) for _ in range(3))
+        d.ellipse((x - r, y - r, x + r, y + r), outline=col, width=6)
+    img.save(out_path, "PNG")
+
+
+def generate_image(prompt, out_path):
+    account = os.getenv("CF_ACCOUNT_ID", "").strip()
+    token = os.getenv("CF_API_TOKEN", "").strip()
+    if not account or not token:
+        fail("المتغيران CF_ACCOUNT_ID و CF_API_TOKEN مطلوبان.")
+    url = f"https://api.cloudflare.com/client/v4/accounts/{account}/ai/run/{CF_MODEL}"
+    max_base = 2048 - len(PROMPT_SUFFIX)
+    full_prompt = prompt[:max_base] + PROMPT_SUFFIX
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+    payload = {"prompt": full_prompt, "steps": 8}
+
+    last = ""
+    for attempt in range(1, 5):
+        try:
+            r = requests.post(url, headers=headers, json=payload, timeout=180)
+            if r.status_code == 200:
+                data = r.json()
+                b64 = (data.get("result") or {}).get("image") or data.get("image")
+                if not b64:
+                    raise RuntimeError(f"رد بدون صورة: {str(data)[:300]}")
+                raw = base64.b64decode(b64)
+                Image.open(io.BytesIO(raw)).verify()
+                out_path.write_bytes(raw)
+                return
+            last = f"HTTP {r.status_code}: {r.text[:300]}"
+            if r.status_code not in (429, 500, 502, 503, 504):
+                break
+        except (requests.RequestException, RuntimeError, ValueError) as e:
+            last = str(e)
+        wait = 5 * attempt
+        log(f"   ⚠️ محاولة {attempt} فشلت ({last[:120]}) — إعادة بعد {wait}ث")
+        time.sleep(wait)
+    fail(f"فشل توليد الصورة عبر Cloudflare: {last}")
+
+
+def cover_fit(img, tw, th):
+    scale = max(tw / img.width, th / img.height)
+    nw, nh = math.ceil(img.width * scale), math.ceil(img.height * scale)
+    img = img.resize((nw, nh), Image.LANCZOS)
+    left, top = (nw - tw) // 2, (nh - th) // 2
+    return img.crop((left, top, left + tw, top + th))
+
+
+# ----------------------------------------------------------------------------
+# طبقة النص
+# ----------------------------------------------------------------------------
+def load_font(size):
+    # BASIC ضروري: التشكيل والاتجاه يتمّان عبر arabic_reshaper + python-bidi،
+    # ولو تُرك raqm لأعاد ترتيب الحروف مرة ثانية وانعكس النص.
+    return ImageFont.truetype(str(FONT_PATH), size, layout_engine=ImageFont.Layout.BASIC)
+
+
+def has_arabic(s):
+    return bool(ARABIC_RE.search(s))
+
+
+def shape(text):
+    return get_display(arabic_reshaper.reshape(text), base_dir="R")
+
+
+def tokenize(text, gold_words):
+    tokens = []
+    for i, w in enumerate(text.split()):
+        gold = i < gold_words
+        if (tokens and not has_arabic(w) and not has_arabic(tokens[-1]["text"])
+                and tokens[-1]["gold"] == gold):
+            tokens[-1]["text"] += " " + w      # دمج الكلمات اللاتينية المتتالية في وحدة واحدة
+        else:
+            tokens.append({"text": w, "gold": gold})
+    return tokens
+
+
+def wrap_tokens(tokens, space, max_w):
+    lines, cur, cur_w = [], [], 0.0
+    for t in tokens:
+        add = t["w"] if not cur else space + t["w"]
+        if cur and cur_w + add > max_w:
+            lines.append(cur)
+            cur, cur_w = [t], t["w"]
+        else:
+            cur.append(t)
+            cur_w += add
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+def smoothstep(t):
+    t = max(0.0, min(1.0, t))
+    return t * t * (3 - 2 * t)
+
+
+def build_text_layer(text, is_hook, out_path):
+    size = HOOK_FONT_SIZE if is_hook else BODY_FONT_SIZE
+    gold_words = 10 ** 6 if is_hook else GOLD_LEAD_WORDS
+    while True:
+        font = load_font(size)
+        space = max(font.getlength(" "), size * 0.25)
+        tokens = tokenize(text, gold_words)
+        for t in tokens:
+            t["disp"] = shape(t["text"])
+            t["w"] = font.getlength(t["disp"])
+        lines = wrap_tokens(tokens, space, MAX_TEXT_W)
+        line_h = int(size * LINE_SPACING)
+        block_h = line_h * len(lines)
+        if block_h <= MAX_BLOCK_H or size <= MIN_FONT_SIZE:
+            break
+        size -= 4
+
+    bar_extra = (BAR_GAP + BAR_HEIGHT) if is_hook else 0
+    full_h = block_h + bar_extra
+    top = int(H * TEXT_CENTER_Y - full_h / 2)
+
+    # تدرج أسود خلف النص
+    y0, y1 = max(0, top - GRAD_PAD), min(H - 1, top + full_h + GRAD_PAD)
+    ramp = max(1.0, min(GRAD_RAMP, (y1 - y0) / 2))
+    col = [0] * H
+    for y in range(y0, y1 + 1):
+        t = min((y - y0) / ramp, (y1 - y) / ramp, 1.0)
+        col[y] = int(255 * GRAD_ALPHA * smoothstep(t))
+    ga = Image.new("L", (1, H))
+    ga.putdata(col)
+    ga = ga.resize((W, H))
+    grad = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    grad.putalpha(ga)
+
+    shadow_mask = Image.new("L", (W, H), 0)
+    sd = ImageDraw.Draw(shadow_mask)
+    text_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    td = ImageDraw.Draw(text_layer)
+
+    y = top
+    for line in lines:
+        lw = sum(t["w"] for t in line) + space * (len(line) - 1)
+        x = (W + lw) / 2                      # الحافة اليمنى للسطر (RTL)
+        for t in line:
+            x -= t["w"]
+            color = GOLD if t["gold"] else WHITE
+            sd.text((x + SHADOW_DX, y + SHADOW_DY), t["disp"], font=font, fill=255)
+            td.text((x, y), t["disp"], font=font, fill=color + (255,),
+                    stroke_width=STROKE, stroke_fill=(0, 0, 0, 255))
+            x -= space
+        y += line_h
+
+    shadow_mask = shadow_mask.filter(ImageFilter.GaussianBlur(SHADOW_BLUR))
+    shadow_mask = shadow_mask.point(lambda v: int(v * 0.9))
+    shadow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    shadow.putalpha(shadow_mask)
+
+    layer = Image.alpha_composite(grad, shadow)
+
+    if is_hook:
+        widest = max(sum(t["w"] for t in ln) + space * (len(ln) - 1) for ln in lines)
+        bar_w = int(max(320, min(620, widest * 0.6)))
+        bx0, bx1 = (W - bar_w) // 2, (W + bar_w) // 2
+        by0 = top + block_h + BAR_GAP
+        by1 = by0 + BAR_HEIGHT
+        glow_src = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        ImageDraw.Draw(glow_src).rounded_rectangle(
+            (bx0, by0, bx1, by1), radius=BAR_HEIGHT // 2, fill=BAR_COLOR + (255,))
+        glow = glow_src.filter(ImageFilter.GaussianBlur(BAR_GLOW_BLUR))
+        layer = Image.alpha_composite(layer, glow)
+        layer = Image.alpha_composite(layer, glow)          # مرتان لتقوية التوهج
+        layer = Image.alpha_composite(layer, glow_src)
+        core = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        ImageDraw.Draw(core).rounded_rectangle(
+            (bx0 + 6, by0 + 3, bx1 - 6, by0 + 6), radius=2, fill=BAR_CORE + (200,))
+        layer = Image.alpha_composite(layer, core)
+
+    layer = Image.alpha_composite(layer, text_layer)
+    layer.save(out_path, "PNG")
+
+
+# ----------------------------------------------------------------------------
+# FFmpeg
+# ----------------------------------------------------------------------------
+def run(cmd):
+    cmd = [str(c) for c in cmd]
+    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if p.returncode != 0:
+        log("---- أمر FFmpeg الفاشل ----")
+        log(" ".join(cmd))
+        log("---- stderr ----")
+        log(p.stderr[-3000:])
+        fail("فشل تنفيذ FFmpeg.")
+    return p
+
+
+def scene_frames(k, text):
+    if k == 0:
+        d = HOOK_DURATION
+    else:
+        d = min(MAX_SCENE, max(MIN_SCENE, len(text.split()) * WORD_SEC + BASE_SEC))
+    return int(round(d * FPS))
+
+
+def ken_burns(k, n):
+    mode = k % 3
+    cx, cy = "iw/2-(iw/zoom/2)", "ih/2-(ih/zoom/2)"
+    if mode == 0:       # تكبير للداخل
+        z, x, y = f"1+{ZOOM_AMOUNT}*on/{n}", cx, cy
+    elif mode == 1:     # تصغير للخارج
+        z, x, y = f"{1 + ZOOM_AMOUNT}-{ZOOM_AMOUNT}*on/{n}", cx, cy
+    else:               # إزاحة أفقية ناعمة (الاتجاه يتبدّل في كل مرة)
+        prog = f"on/{n}" if (k // 3) % 2 == 0 else f"(1-on/{n})"
+        z, x, y = f"{PAN_ZOOM}", f"(iw-iw/zoom)*{prog}", cy
+    return f"zoompan=z='{z}':x='{x}':y='{y}':d={n}:s={W}x{H}:fps={FPS}"
+
+
+def render_scene(k, bg_path, txt_path, frames, out_path, loop_frame=None):
+    """loop_frame: أول إطار من الفيديو؛ يُذاب فيه آخر مشهد ليتطابق الإطار الأخير مع الأول."""
+    d = frames / FPS
+    fo = LOOP_BLEND if loop_frame else FADE_OUT
+    fg = (
+        f"[0:v]{ken_burns(k, frames)},"
+        f"eq=contrast=1.08:saturation=1.12:gamma=0.98,"
+        f"vignette=angle=PI/4,format=yuv420p[bg];"
+        f"[1:v]format=rgba,fade=t=in:st=0:d={FADE_IN}:alpha=1,"
+        f"fade=t=out:st={d - fo:.3f}:d={fo}:alpha=1[tx];"
+    )
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+           "-i", bg_path,
+           "-loop", "1", "-framerate", FPS, "-t", f"{d:.3f}", "-i", txt_path]
+    if loop_frame:
+        cmd += ["-loop", "1", "-framerate", FPS, "-t", f"{d:.3f}", "-i", loop_frame]
+        st = max(0.0, d - LOOP_BLEND - 1 / FPS)
+        fg += (
+            "[bg][tx]overlay=0:0:shortest=1:format=auto[v0];"
+            f"[2:v]format=rgba,fade=t=in:st={st:.3f}:d={LOOP_BLEND}:alpha=1[lp];"
+            "[v0][lp]overlay=0:0:shortest=1:format=auto,format=yuv420p[v]"
+        )
+    else:
+        fg += "[bg][tx]overlay=0:0:shortest=1:format=auto,format=yuv420p[v]"
+    run(cmd + ["-filter_complex", fg,
+               "-map", "[v]", "-frames:v", frames, "-r", FPS,
+               "-c:v", "libx264", "-preset", "medium", "-crf", "16",
+               "-pix_fmt", "yuv420p", "-an", out_path])
+
+
+def concat_clips(clips, out_path):
+    lst = WORK_DIR / "concat.txt"
+    lst.write_text("".join(f"file '{Path(c).resolve().as_posix()}'\n" for c in clips),
+                   encoding="utf-8")
+    run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+         "-f", "concat", "-safe", "0", "-i", lst, "-c", "copy", out_path])
+
+
+def pick_files(folder, exts):
+    if not folder.exists():
+        return []
+    return sorted(p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in exts)
+
+
+def compose_final(base, total, dust, music, sfx, boundaries, out_path):
+    """يدمج: الغبار + الموسيقى + المؤثرات مع Ducking."""
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", base]
+    n_in = 1
+
+    vparts = []
+    if dust:
+        cmd += ["-stream_loop", "-1", "-t", f"{total:.3f}", "-i", dust]
+        d_idx = n_in
+        n_in += 1
+        vparts.append("[0:v]format=gbrp[b]")
+        vparts.append(f"[{d_idx}:v]fps={FPS},scale={W}:{H}:force_original_aspect_ratio=increase,"
+                      f"crop={W}:{H},setsar=1,format=gbrp[d]")
+        vparts.append(f"[b][d]blend=all_mode={DUST_BLEND_MODE}:all_opacity={DUST_OPACITY}:shortest=1,"
+                      f"format=yuv420p[vout]")
+    else:
+        vparts.append("[0:v]format=yuv420p[vout]")
+
+    cmd += ["-stream_loop", "-1", "-t", f"{total:.3f}", "-i", music]
+    m_idx = n_in
+    n_in += 1
+
+    stereo = "aformat=sample_rates=44100:channel_layouts=stereo"
+    aparts = [
+        f"[{m_idx}:a]{stereo},atrim=0:{total:.3f},asetpts=PTS-STARTPTS,"
+        f"volume={MUSIC_VOLUME},afade=t=in:st=0:d={MUSIC_FADE_IN},"
+        f"afade=t=out:st={max(0.0, total - MUSIC_FADE_OUT):.3f}:d={MUSIC_FADE_OUT}[music]"
+    ]
+
+    k = len(boundaries)
+    if sfx and k > 0:
+        cmd += ["-i", sfx]
+        s_idx = n_in
+        n_in += 1
+        aparts.append(f"[{s_idx}:a]{stereo},atrim=0:{SFX_MAX_LEN},asetpts=PTS-STARTPTS,"
+                      f"volume={SFX_VOLUME}[sfxsrc]")
+        if k > 1:
+            aparts.append(f"[sfxsrc]asplit={k}" + "".join(f"[s{j}]" for j in range(k)))
+        else:
+            aparts.append("[sfxsrc]anull[s0]")
+        for j, t in enumerate(boundaries):
+            ms = max(0, int(round(t * 1000)) + SFX_OFFSET_MS)
+            aparts.append(f"[s{j}]adelay={ms}|{ms}[e{j}]")
+        # قاعدة صامتة بطول الفيديو كله: تضمن أن مسار المؤثرات (وبالتالي الـ Ducking)
+        # يغطي المدة بالكامل ولا ينتهي عند آخر مؤثر.
+        aparts.append(f"anullsrc=r=44100:cl=stereo:d={total:.3f}[sil]")
+        aparts.append("[sil]" + "".join(f"[e{j}]" for j in range(k)) +
+                      f"amix=inputs={k + 1}:duration=longest:normalize=0,"
+                      f"atrim=0:{total:.3f}[sfxfull]")
+        aparts.append("[sfxfull]asplit=2[sc][sfxmix]")
+        aparts.append(f"[music][sc]sidechaincompress=threshold={DUCK_THRESHOLD}:ratio={DUCK_RATIO}:"
+                      f"attack={DUCK_ATTACK_MS}:release={DUCK_RELEASE_MS}:makeup=1[ducked]")
+        aparts.append("[ducked][sfxmix]amix=inputs=2:duration=first:normalize=0,"
+                      "alimiter=limit=0.95[aout]")
+    else:
+        aparts.append("[music]alimiter=limit=0.95[aout]")
+
+    cmd += ["-filter_complex", ";".join(vparts + aparts),
+            "-map", "[vout]", "-map", "[aout]",
+            "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+            "-profile:v", "high", "-pix_fmt", "yuv420p", "-r", FPS,
+            "-c:a", "aac", "-b:a", f"{AUDIO_KBPS}k", "-ar", "44100",
+            "-t", f"{total:.3f}", "-movflags", "+faststart", out_path]
+    run(cmd)
+
+
+def encode_two_pass(src, dst, v_kbps):
+    passlog = WORK_DIR / "x264_2pass"
+    common = ["-c:v", "libx264", "-preset", "medium", "-b:v", f"{v_kbps}k",
+              "-maxrate", f"{int(v_kbps * 1.4)}k", "-bufsize", f"{int(v_kbps * 2)}k",
+              "-pix_fmt", "yuv420p", "-r", FPS, "-passlogfile", passlog]
+    run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", src, *common,
+         "-pass", "1", "-an", "-f", "null", os.devnull])
+    run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", src, *common,
+         "-pass", "2", "-c:a", "aac", "-b:a", f"{AUDIO_KBPS}k", "-ar", "44100",
+         "-movflags", "+faststart", dst])
+
+
+def fit_to_payload(master, total, cover_path, out_path):
+    """Make.com يقبل Webhook حتى 5MB فقط، فإن كان الفيديو أكبر يُعاد ترميزه بحجم مناسب."""
+    limit = int(MAKE_MAX_MB * 1024 * 1024)
+    cover_bytes = cover_path.stat().st_size
+    # الغلاف يُرسل مرتين: داخل الفيديو (attached_pic) وكملف مستقل
+    available = int(limit * PAYLOAD_SAFETY) - 2 * cover_bytes - PAYLOAD_OVERHEAD
+    size = master.stat().st_size
+    log(f"   حجم الفيديو الأصلي: {size / 1e6:.2f}MB | المتاح للفيديو: {available / 1e6:.2f}MB")
+    if size <= available:
+        shutil.copy(master, out_path)
+        return
+    v_kbps = int((available * 8 / total / 1000) * 0.96 - AUDIO_KBPS)
+    if v_kbps < 600:
+        log(f"   ⚠️ الفيديو طويل جداً لحد {MAKE_MAX_MB}MB (البت ريت {v_kbps}k) — سيُرفع إلى 600k")
+        v_kbps = 600
+    for attempt in range(1, 4):
+        log(f"   إعادة ترميز بحجم مستهدف (محاولة {attempt}): {v_kbps}kbps")
+        encode_two_pass(master, out_path, v_kbps)
+        size = out_path.stat().st_size
+        log(f"   الحجم الناتج: {size / 1e6:.2f}MB")
+        if size <= available:
+            return
+        v_kbps = max(300, int(v_kbps * available / size * 0.94))
+    log("   ⚠️ تعذّر النزول تحت الحد المطلوب؛ سنحاول الإرسال على أي حال.")
+
+
+def attach_cover(video, cover, out_path):
+    run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+         "-i", video, "-i", cover,
+         "-map", "0", "-map", "1", "-c", "copy",
+         "-disposition:v:1", "attached_pic",
+         "-movflags", "+faststart", out_path])
+
+
+# ----------------------------------------------------------------------------
+# الإرسال إلى Make.com
+# ----------------------------------------------------------------------------
+def send_to_make(video_path, cover_path, caption, video_id):
+    url = os.getenv("MAKE_WEBHOOK_URL", "").strip()
+    if not url:
+        fail("المتغير MAKE_WEBHOOK_URL مطلوب.")
+    total = video_path.stat().st_size + cover_path.stat().st_size
+    log(f"   حجم الإرسال التقريبي: {total / 1e6:.2f}MB")
+
+    last = ""
+    for attempt in range(1, 4):
+        try:
+            with open(video_path, "rb") as fv, open(cover_path, "rb") as fc:
+                files = {
+                    "video": (f"reel_{video_id}.mp4", fv, "video/mp4"),
+                    "cover": (f"cover_{video_id}.jpg", fc, "image/jpeg"),
+                }
+                data = {"caption": caption, "video_id": str(video_id)}
+                r = requests.post(url, files=files, data=data, timeout=300)
+            if 200 <= r.status_code < 300:
+                log(f"   ✅ Make.com ردّ: {r.status_code} {r.text[:80]!r}")
+                return
+            last = f"HTTP {r.status_code}: {r.text[:300]}"
+            if r.status_code == 413:
+                last += " (الحمولة أكبر من حد Make.com)"
+            if r.status_code < 500 and r.status_code != 429:
+                break
+        except requests.RequestException as e:
+            last = str(e)
+        log(f"   ⚠️ محاولة إرسال {attempt} فشلت ({last[:150]})")
+        time.sleep(8 * attempt)
+    fail(f"فشل الإرسال إلى Make.com: {last}")
+
+
+# ----------------------------------------------------------------------------
+# البرنامج الرئيسي
+# ----------------------------------------------------------------------------
+def main():
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        fail("FFmpeg غير مثبّت.")
+    if not FONT_PATH.exists():
+        fail("الملف assets/font.ttf غير موجود (خط عربي مطلوب).")
+
+    idx = read_progress()
+    log(f"▶ الصف الحالي (idx) = {idx}  → الفيديو رقم {idx + 1}")
+
+    df_scripts = load_table("scripts")
+    df_prompts = load_table("prompts")
+    df_caps = load_table("captions")
+
+    if idx >= len(df_scripts):
+        log(f"✅ انتهت كل الفيديوهات ({len(df_scripts)} صف). أضف صفوفاً جديدة أو صفّر progress.txt.")
+        return
+    if idx >= len(df_prompts):
+        fail(f"جدول prompts لا يحتوي الصف {idx + 1}.")
+
+    scenes = get_scenes(df_scripts, df_prompts, idx)
+    caption = ""
+    if idx < len(df_caps):
+        caption = clean(df_caps.iloc[idx][find_caption_col(df_caps)])
+    if not caption:
+        log("⚠️ لا يوجد وصف لهذا الفيديو في captions — سيُرسل وصف فارغ.")
+    log(f"   عدد المشاهد: {len(scenes)}")
+
+    music_files = pick_files(MUSIC_DIR, {".mp3"})
+    if not music_files:
+        fail("لا توجد ملفات .mp3 داخل مجلد music/.")
+    sfx_files = pick_files(SFX_DIR, {".mp3"})
+    if not sfx_files:
+        log("⚠️ لا توجد مؤثرات في sfx/ — سيتم تخطي المؤثرات والـ Ducking.")
+    dust = DUST_PATH if DUST_PATH.exists() else None
+    if not dust:
+        log("⚠️ assets/dust.mp4 غير موجود — سيتم تخطي طبقة الغبار.")
+    music = random.choice(music_files)
+    sfx = random.choice(sfx_files) if sfx_files else None
+    log(f"   الموسيقى: {music.name} | المؤثر: {sfx.name if sfx else '-'}")
+
+    shutil.rmtree(OUT_DIR, ignore_errors=True)
+    WORK_DIR.mkdir(parents=True, exist_ok=True)
+
+    # 1) الصور
+    log("\n🖼️  توليد الصور...")
+    bg_paths, raw_first = [], None
+    for k, sc in enumerate(scenes):
+        raw_path = WORK_DIR / f"raw_{k}.img"
+        if MOCK_IMAGES:
+            mock_image(sc["n"], raw_path)
+        else:
+            log(f"   مشهد {sc['n']}...")
+            generate_image(sc["prompt"], raw_path)
+        img = Image.open(raw_path).convert("RGB")
+        if k == 0:
+            raw_first = img.copy()
+        bg = cover_fit(img, BG_W, BG_H).filter(ImageFilter.UnsharpMask(radius=2, percent=50, threshold=3))
+        bg_path = WORK_DIR / f"bg_{k}.jpg"
+        bg.save(bg_path, "JPEG", quality=95)
+        bg_paths.append(bg_path)
+
+    # الغلاف: المشهد الأول نظيف تماماً
+    cover_path = WORK_DIR / "cover.jpg"
+    cover_fit(raw_first, W, H).save(cover_path, "JPEG", quality=88, optimize=True)
+
+    # 2) طبقات النص + 3) مقاطع المشاهد
+    log("\n🎬 بناء المشاهد...")
+    clips, frames_list = [], []
+    for k, sc in enumerate(scenes):
+        frames = scene_frames(k, sc["text"])
+        frames_list.append(frames)
+        txt_path = WORK_DIR / f"text_{k}.png"
+        build_text_layer(sc["text"], k == 0, txt_path)
+        clip = WORK_DIR / f"scene_{k}.mp4"
+        loop_frame = None
+        if k == len(scenes) - 1 and len(scenes) > 1:
+            loop_frame = first_frame          # إغلاق الحلقة: آخر مشهد يذوب في أول إطار
+        render_scene(k, bg_paths[k], txt_path, frames, clip, loop_frame)
+        if k == 0:
+            first_frame = WORK_DIR / "first_frame.png"
+            run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                 "-i", clip, "-frames:v", 1, first_frame])
+        clips.append(clip)
+        log(f"   مشهد {sc['n']}: {frames / FPS:.2f}ث")
+
+    total = sum(frames_list) / FPS
+    boundaries, acc = [], 0
+    for f in frames_list[:-1]:
+        acc += f
+        boundaries.append(acc / FPS)
+    log(f"   المدة الكلية: {total:.2f}ث | لحظات الانتقال: {[round(b, 2) for b in boundaries]}")
+
+    # 4) الدمج والصوت
+    log("\n🎞️  الدمج النهائي (غبار + موسيقى + مؤثرات)...")
+    base = WORK_DIR / "base.mp4"
+    concat_clips(clips, base)
+    master = WORK_DIR / "master.mp4"
+    compose_final(base, total, dust, music, sfx, boundaries, master)
+
+    # 5) ضبط الحجم لحد Make.com ثم حقن الغلاف
+    log("\n📦 ضبط الحجم وحقن الغلاف...")
+    fitted = WORK_DIR / "fitted.mp4"
+    fit_to_payload(master, total, cover_path, fitted)
+    video_id = idx + 1
+    final_video = OUT_DIR / f"reel_{video_id}.mp4"
+    attach_cover(fitted, cover_path, final_video)
+    final_cover = OUT_DIR / f"cover_{video_id}.jpg"
+    shutil.copy(cover_path, final_cover)
+    log(f"   الناتج: {final_video.name} ({final_video.stat().st_size / 1e6:.2f}MB)")
+
+    # 6) الإرسال
+    if NO_UPLOAD:
+        log("\n⏭️  NO_UPLOAD مفعّل: لا إرسال ولا تحديث للتقدم.")
+        return
+    log("\n🚀 الإرسال إلى Make.com...")
+    send_to_make(final_video, final_cover, caption, video_id)
+
+    write_progress(idx + 1)
+    log(f"\n✅ تم. progress.txt = {idx + 1}")
+
+
+if __name__ == "__main__":
+    main()
