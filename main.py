@@ -34,7 +34,7 @@ from pathlib import Path
 import arabic_reshaper
 import pandas as pd
 import requests
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 try:
     from bidi.algorithm import get_display
@@ -61,7 +61,8 @@ BG_W, BG_H = W * 2, H * 2          # دقة الصورة قبل التحريك (
 MAX_SCENES = 6
 
 # --- التوقيت ---
-HOOK_DURATION = 2.3                 # المشهد الأول ثابت
+HOOK_DURATION = 4.0                 # المشهد الأول ثابت
+OUTRO_DURATION = 3.0                # المشهد الختامي (دعوة المتابعة)
 WORD_SEC = 0.27
 BASE_SEC = 0.7
 MIN_SCENE = 2.4
@@ -84,7 +85,16 @@ LINE_SPACING = 1.5
 MAX_TEXT_W = 880
 MAX_BLOCK_H = 820
 TEXT_CENTER_Y = 0.50                # مركز كتلة النص (نسبة من الارتفاع)
-GOLD_LEAD_WORDS = 2                 # عدد الكلمات الذهبية في بداية كل نقطة (المشاهد 2+)
+# المشاهد 2+: الكلمات التي قبل النقطتين (:) تُلوَّن بالأصفر والباقي أبيض
+YELLOW = (255, 225, 40)             # أصفر ساطع لعبارة المتابعة فوق الأحمر
+OUTRO_TEXT = ("إذا كنت مهتمًا بخفايا علم النفس وأسرار البشر، فأنصحك بمتابعتي… "
+              "هنا ستكتشف ما لا يراه الآخرون.")      # (الإيموجي لا يُرسم داخل الفيديو؛ ضعه في الوصف)
+OUTRO_YELLOW_PHRASE = "فأنصحك بمتابعتي"
+OUTRO_FONT_SIZE = 74
+OUTRO_TEXT_W = 800
+OUTRO_PAD_X = 64
+OUTRO_PAD_Y = 62
+OUTRO_RADIUS = 52
 STROKE = 3
 SHADOW_DX, SHADOW_DY, SHADOW_BLUR = 4, 7, 10
 BAR_COLOR = (255, 214, 10)          # الشريط الأصفر اللامع تحت العنوان
@@ -104,7 +114,7 @@ DUST_BLEND_MODE = os.getenv("DUST_BLEND_MODE", "screen").strip() or "screen"
 MUSIC_VOLUME = 0.32
 MUSIC_FADE_IN = 0.2                 # تلاشٍ قصير جداً عند البداية والنهاية كي لا يُسمع قطع عند التكرار
 MUSIC_FADE_OUT = 0.6
-SFX_VOLUME = 1.0
+SFX_VOLUME = 0.5                    # 50% من مستوى المؤثر الأصلي
 SFX_MAX_LEN = 2.0                   # أقصى طول لمقطع المؤثر (ثانية)
 SFX_OFFSET_MS = 0                   # إزاحة المؤثر عن لحظة الانتقال (بالميلي ثانية)
 DUCK_THRESHOLD = 0.03
@@ -308,15 +318,55 @@ def shape(text):
     return get_display(arabic_reshaper.reshape(text), base_dir="R")
 
 
-def tokenize(text, gold_words):
+EMOJI_RE = re.compile("[\U00010000-\U0010FFFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200d]")
+PUNCT = "،,.…!؟?:؛;\"'«»()"
+
+
+def strip_emoji(text):
+    """الإيموجي لا يوجد في الخط العربي فيظهر مربعاً، لذلك يُحذف من النص المرسوم."""
+    return re.sub(r"\s+", " ", EMOJI_RE.sub("", text)).strip()
+
+
+def make_tokens(text, kind):
+    """يقسّم النص إلى وحدات مع تحديد الكلمات الصفراء حسب نوع المشهد."""
+    if kind == "body":
+        m = re.search(r"[:：]", text)
+        if m:
+            before = text[:m.end()].split()
+            words = before + text[m.end():].split()
+            flags = [i < len(before) for i in range(len(words))]
+        else:
+            log(f"   ⚠️ لا توجد نقطتان (:) في النص «{text[:30]}…» — لن تُلوَّن أي كلمة بالأصفر")
+            words = text.split()
+            flags = [False] * len(words)
+    elif kind == "outro":
+        words = text.split()
+        flags = [False] * len(words)
+        phrase = OUTRO_YELLOW_PHRASE.split()
+        stripped = [w.strip(PUNCT) for w in words]
+        for i in range(len(words) - len(phrase) + 1):
+            if stripped[i:i + len(phrase)] == phrase:
+                for j in range(len(phrase)):
+                    flags[i + j] = True
+    else:                                     # hook
+        words = text.split()
+        flags = [True] * len(words)
+
     tokens = []
-    for i, w in enumerate(text.split()):
-        gold = i < gold_words
+    for w, gold in zip(words, flags):
         if (tokens and not has_arabic(w) and not has_arabic(tokens[-1]["text"])
                 and tokens[-1]["gold"] == gold):
             tokens[-1]["text"] += " " + w      # دمج الكلمات اللاتينية المتتالية في وحدة واحدة
         else:
             tokens.append({"text": w, "gold": gold})
+    if kind == "outro":                        # عبارة المتابعة تبقى متصلة على سطر واحد
+        merged = []
+        for t in tokens:
+            if merged and t["gold"] and merged[-1]["gold"]:
+                merged[-1]["text"] += " " + t["text"]
+            else:
+                merged.append(t)
+        tokens = merged
     return tokens
 
 
@@ -340,39 +390,88 @@ def smoothstep(t):
     return t * t * (3 - 2 * t)
 
 
-def build_text_layer(text, is_hook, out_path):
-    size = HOOK_FONT_SIZE if is_hook else BODY_FONT_SIZE
-    gold_words = 10 ** 6 if is_hook else GOLD_LEAD_WORDS
+def make_red_panel(w, h):
+    """لوحة حمراء لامعة (تدرج + لمعة زجاجية في النصف العلوي + حد فاتح)."""
+    panel = Image.new("RGBA", (w, h))
+    d = ImageDraw.Draw(panel)
+    for yy in range(h):
+        t = yy / max(1, h - 1)
+        d.line([(0, yy), (w, yy)],
+               fill=(int(240 - 95 * t), int(32 - 26 * t), int(42 - 28 * t), 255))
+    gloss = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    gd = ImageDraw.Draw(gloss)
+    gh = int(h * 0.50)
+    for yy in range(gh):
+        a = int(125 * (1 - yy / gh) ** 1.4 + 6)
+        gd.line([(0, yy), (w, yy)], fill=(255, 255, 255, a))
+    inset = Image.new("L", (w, h), 0)
+    ImageDraw.Draw(inset).rounded_rectangle((7, 7, w - 8, h - 8),
+                                            radius=OUTRO_RADIUS - 5, fill=255)
+    gloss.putalpha(ImageChops.multiply(gloss.getchannel("A"), inset))
+    panel = Image.alpha_composite(panel, gloss)
+    ImageDraw.Draw(panel).rounded_rectangle((1, 1, w - 2, h - 2), radius=OUTRO_RADIUS,
+                                            outline=(255, 140, 140, 235), width=4)
+    mask = Image.new("L", (w, h), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, w - 1, h - 1), radius=OUTRO_RADIUS, fill=255)
+    panel.putalpha(mask)
+    return panel
+
+
+def build_text_layer(text, kind, out_path):
+    """kind: hook (المشهد الأول) | body (2+) | outro (الختام)."""
+    text = strip_emoji(text)
+    size = {"hook": HOOK_FONT_SIZE, "outro": OUTRO_FONT_SIZE}.get(kind, BODY_FONT_SIZE)
+    max_w = OUTRO_TEXT_W if kind == "outro" else MAX_TEXT_W
+    base_color = YELLOW if kind == "outro" else GOLD
     while True:
         font = load_font(size)
         space = max(font.getlength(" "), size * 0.25)
-        tokens = tokenize(text, gold_words)
+        tokens = make_tokens(text, kind)
         for t in tokens:
             t["disp"] = shape(t["text"])
             t["w"] = font.getlength(t["disp"])
-        lines = wrap_tokens(tokens, space, MAX_TEXT_W)
+        lines = wrap_tokens(tokens, space, max_w)
         line_h = int(size * LINE_SPACING)
         block_h = line_h * len(lines)
         if block_h <= MAX_BLOCK_H or size <= MIN_FONT_SIZE:
             break
         size -= 4
+    widest = max(sum(t["w"] for t in ln) + space * (len(ln) - 1) for ln in lines)
 
-    bar_extra = (BAR_GAP + BAR_HEIGHT) if is_hook else 0
+    bar_extra = (BAR_GAP + BAR_HEIGHT) if kind == "hook" else 0
     full_h = block_h + bar_extra
     top = int(H * TEXT_CENTER_Y - full_h / 2)
 
-    # تدرج أسود خلف النص
-    y0, y1 = max(0, top - GRAD_PAD), min(H - 1, top + full_h + GRAD_PAD)
-    ramp = max(1.0, min(GRAD_RAMP, (y1 - y0) / 2))
-    col = [0] * H
-    for y in range(y0, y1 + 1):
-        t = min((y - y0) / ramp, (y1 - y) / ramp, 1.0)
-        col[y] = int(255 * GRAD_ALPHA * smoothstep(t))
-    ga = Image.new("L", (1, H))
-    ga.putdata(col)
-    ga = ga.resize((W, H))
-    grad = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    grad.putalpha(ga)
+    layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+
+    if kind == "outro":
+        # توهج أحمر + لوحة حمراء لامعة خلف النص
+        panel_w = int(min(W - 60, max(560, widest + 2 * OUTRO_PAD_X)))
+        panel_h = int(block_h + 2 * OUTRO_PAD_Y - size * 0.3)
+        px0, py0 = (W - panel_w) // 2, top - OUTRO_PAD_Y + int(size * 0.05)
+        glow_src = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        ImageDraw.Draw(glow_src).rounded_rectangle(
+            (px0, py0, px0 + panel_w, py0 + panel_h), radius=OUTRO_RADIUS, fill=(255, 25, 40, 255))
+        glow = glow_src.filter(ImageFilter.GaussianBlur(34))
+        layer = Image.alpha_composite(layer, glow)
+        layer = Image.alpha_composite(layer, glow)
+        panel_full = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        panel_full.paste(make_red_panel(panel_w, panel_h), (px0, py0))
+        layer = Image.alpha_composite(layer, panel_full)
+    else:
+        # تدرج أسود خلف النص
+        y0, y1 = max(0, top - GRAD_PAD), min(H - 1, top + full_h + GRAD_PAD)
+        ramp = max(1.0, min(GRAD_RAMP, (y1 - y0) / 2))
+        col = [0] * H
+        for y in range(y0, y1 + 1):
+            t = min((y - y0) / ramp, (y1 - y) / ramp, 1.0)
+            col[y] = int(255 * GRAD_ALPHA * smoothstep(t))
+        ga = Image.new("L", (1, H))
+        ga.putdata(col)
+        ga = ga.resize((W, H))
+        grad = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        grad.putalpha(ga)
+        layer = Image.alpha_composite(layer, grad)
 
     shadow_mask = Image.new("L", (W, H), 0)
     sd = ImageDraw.Draw(shadow_mask)
@@ -385,7 +484,7 @@ def build_text_layer(text, is_hook, out_path):
         x = (W + lw) / 2                      # الحافة اليمنى للسطر (RTL)
         for t in line:
             x -= t["w"]
-            color = GOLD if t["gold"] else WHITE
+            color = base_color if t["gold"] else WHITE
             sd.text((x + SHADOW_DX, y + SHADOW_DY), t["disp"], font=font, fill=255)
             td.text((x, y), t["disp"], font=font, fill=color + (255,),
                     stroke_width=STROKE, stroke_fill=(0, 0, 0, 255))
@@ -396,11 +495,9 @@ def build_text_layer(text, is_hook, out_path):
     shadow_mask = shadow_mask.point(lambda v: int(v * 0.9))
     shadow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     shadow.putalpha(shadow_mask)
+    layer = Image.alpha_composite(layer, shadow)
 
-    layer = Image.alpha_composite(grad, shadow)
-
-    if is_hook:
-        widest = max(sum(t["w"] for t in ln) + space * (len(ln) - 1) for ln in lines)
+    if kind == "hook":
         bar_w = int(max(320, min(620, widest * 0.6)))
         bx0, bx1 = (W - bar_w) // 2, (W + bar_w) // 2
         by0 = top + block_h + BAR_GAP
@@ -436,16 +533,18 @@ def run(cmd):
     return p
 
 
-def scene_frames(k, text):
-    if k == 0:
+def scene_frames(k, text, kind="body"):
+    if kind == "outro":
+        d = OUTRO_DURATION
+    elif k == 0:
         d = HOOK_DURATION
     else:
         d = min(MAX_SCENE, max(MIN_SCENE, len(text.split()) * WORD_SEC + BASE_SEC))
     return int(round(d * FPS))
 
 
-def ken_burns(k, n):
-    mode = k % 3
+def ken_burns(k, n, mode=None):
+    mode = k % 3 if mode is None else mode
     cx, cy = "iw/2-(iw/zoom/2)", "ih/2-(ih/zoom/2)"
     if mode == 0:       # تكبير للداخل
         z, x, y = f"1+{ZOOM_AMOUNT}*on/{n}", cx, cy
@@ -457,12 +556,12 @@ def ken_burns(k, n):
     return f"zoompan=z='{z}':x='{x}':y='{y}':d={n}:s={W}x{H}:fps={FPS}"
 
 
-def render_scene(k, bg_path, txt_path, frames, out_path, loop_frame=None):
+def render_scene(k, bg_path, txt_path, frames, out_path, loop_frame=None, mode=None):
     """loop_frame: أول إطار من الفيديو؛ يُذاب فيه آخر مشهد ليتطابق الإطار الأخير مع الأول."""
     d = frames / FPS
     fo = LOOP_BLEND if loop_frame else FADE_OUT
     fg = (
-        f"[0:v]{ken_burns(k, frames)},"
+        f"[0:v]{ken_burns(k, frames, mode)},"
         f"eq=contrast=1.08:saturation=1.12:gamma=0.98,"
         f"vignette=angle=PI/4,format=yuv420p[bg];"
         f"[1:v]format=rgba,fade=t=in:st=0:d={FADE_IN}:alpha=1,"
@@ -716,19 +815,25 @@ def main():
     cover_path = WORK_DIR / "cover.jpg"
     cover_fit(raw_first, W, H).save(cover_path, "JPEG", quality=88, optimize=True)
 
-    # 2) طبقات النص + 3) مقاطع المشاهد
+    # 2) طبقات النص + 3) مقاطع المشاهد (+ المشهد الختامي بنفس صورة المشهد الأول)
     log("\n🎬 بناء المشاهد...")
-    clips, frames_list = [], []
+    plan = []
     for k, sc in enumerate(scenes):
-        frames = scene_frames(k, sc["text"])
+        plan.append({"n": sc["n"], "text": sc["text"], "kind": "hook" if k == 0 else "body",
+                     "bg": bg_paths[k], "mode": None})
+    plan.append({"n": "ختام", "text": OUTRO_TEXT, "kind": "outro",
+                 "bg": bg_paths[0], "mode": 1})     # تصغير بطيء ينتهي عند وضع أول إطار → حلقة سلسة
+
+    clips, frames_list = [], []
+    first_frame = None
+    for k, sc in enumerate(plan):
+        frames = scene_frames(k, sc["text"], sc["kind"])
         frames_list.append(frames)
         txt_path = WORK_DIR / f"text_{k}.png"
-        build_text_layer(sc["text"], k == 0, txt_path)
+        build_text_layer(sc["text"], sc["kind"], txt_path)
         clip = WORK_DIR / f"scene_{k}.mp4"
-        loop_frame = None
-        if k == len(scenes) - 1 and len(scenes) > 1:
-            loop_frame = first_frame          # إغلاق الحلقة: آخر مشهد يذوب في أول إطار
-        render_scene(k, bg_paths[k], txt_path, frames, clip, loop_frame)
+        loop_frame = first_frame if k == len(plan) - 1 else None   # الختام يذوب في أول إطار
+        render_scene(k, sc["bg"], txt_path, frames, clip, loop_frame, sc["mode"])
         if k == 0:
             first_frame = WORK_DIR / "first_frame.png"
             run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
