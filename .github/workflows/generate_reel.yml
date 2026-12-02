@@ -1,9 +1,8 @@
 name: Generate Reel
 
+# التشغيل يدوي فقط (workflow_dispatch). لا توجد جدولة تلقائية هنا،
+# فيمكنك تشغيله من تبويب Actions أو من cron job خارجي عبر GitHub API (انظر README).
 on:
-  schedule:
-    # يومياً الساعة 12:00 بتوقيت UTC (غيّرها حسب رغبتك)
-    - cron: "0 12 * * *"
   workflow_dispatch:
     inputs:
       dry_run:
