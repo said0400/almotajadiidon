@@ -7,17 +7,31 @@ jobs:
   send-dummy-data:
     runs-on: ubuntu-latest
     steps:
-      - name: Install FFmpeg
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Install FFmpeg and jq
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg jq
 
-      - name: Generate Dummy Files and Send to Make
+      - name: Generate, Upload, and Send URL to Make
         env:
           MAKE_WEBHOOK_URL: ${{ secrets.MAKE_WEBHOOK_URL }}
         run: |
+          # 1. توليد الفيديو وصورة الغلاف
           ffmpeg -f lavfi -i color=c=black:s=1080x1920:d=2 -c:v libx264 -pix_fmt yuv420p test_video.mp4
           ffmpeg -f lavfi -i color=c=black:s=1080x1920 -frames:v 1 test_cover.jpg
+
+          # 2. رفع الفيديو والحصول على الرابط المباشر
+          VIDEO_RES=$(curl -s -F "file=@test_video.mp4" https://tmpfiles.org)
+          VIDEO_URL=$(echo "$VIDEO_RES" | jq -r '.data.url' | sed 's|tmpfiles.org/|tmpfiles.org/dl/|')
+
+          # 3. رفع صورة الغلاف والحصول على الرابط المباشر
+          COVER_RES=$(curl -s -F "file=@test_cover.jpg" https://tmpfiles.org)
+          COVER_URL=$(echo "$COVER_RES" | jq -r '.data.url' | sed 's|tmpfiles.org/|tmpfiles.org/dl/|')
+
+          # 4. إرسال الروابط والنصوص فقط إلى Make Webhook (استهلاك ~0 MB)
           curl -X POST "$MAKE_WEBHOOK_URL" \
-            -F "video=@test_video.mp4;type=video/mp4" \
-            -F "cover=@test_cover.jpg;type=image/jpeg" \
-            -F "caption=إذا كنت تبحث عن الجانب الخفي في علم النفس، أنصحك بمتابعتي #علم_النفس #وعي" \
-            -F "video_id=1"
+            -H "Content-Type: application/json" \
+            -d "{
+              \"video_url\": \"$VIDEO_URL\",
+              \"cover_url\": \"$COVER_URL\",
+              \"caption\": \"إذا كنت تبحث عن الجانب الخفي في علم النفس، أنصحك بمتابعتي #علم_النفس #وعي\",
+              \"video_id\": 1
+            }"
