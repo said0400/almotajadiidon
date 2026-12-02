@@ -45,6 +45,11 @@ jobs:
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
           MAKE_WEBHOOK_URL: ${{ secrets.MAKE_WEBHOOK_URL }}
+          # رفع الفيديو إلى GitHub Releases (يُحذف بعد 24 ساعة) وإرسال رابطه إلى Make
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # اختياري: مستودع عام منفصل للفيديوهات (اتركهما غير معرّفين لاستخدام مستودع المشروع)
+          RELEASES_REPO: ${{ secrets.RELEASES_REPO }}
+          RELEASES_TOKEN: ${{ secrets.RELEASES_TOKEN }}
           NO_UPLOAD: ${{ github.event.inputs.dry_run == 'true' && '1' || '' }}
         run: python main.py
 
