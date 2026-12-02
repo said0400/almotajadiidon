@@ -7,16 +7,24 @@
   1. قراءة رقم الصف من progress.txt وسحب الصف من الجداول الثلاثة.
   2. توليد صورة لكل مشهد عبر Cloudflare Workers AI (flux-1-schnell).
   3. بناء طبقة نص شفافة مستقلة لكل مشهد (PNG RGBA).
-  4. مونتاج FFmpeg: Ken Burns + Color Grading + Vignette + النص + الغبار + الصوت.
-  5. حقن الغلاف داخل الفيديو وإرسال الفيديو والغلاف والوصف إلى Make.com.
+  4. مونتاج FFmpeg: حركة عشوائية + انتقالات عشوائية + النص + الغبار + الصوت.
+  5. رفع الفيديو إلى GitHub Releases (يُحذف بعد 24 ساعة) وإرسال رابطه إلى Make.com.
   6. تحديث progress.txt بعد نجاح الإرسال فقط.
 
 متغيرات البيئة:
   CF_ACCOUNT_ID, CF_API_TOKEN, MAKE_WEBHOOK_URL   (من GitHub Secrets)
-  MAKE_MAX_PAYLOAD_MB   (اختياري، الافتراضي 5 = حد Make.com للـ Webhook)
+  DELIVERY_MODE         link (الافتراضي: رابط عبر GitHub Releases) | file (إرسال الملف نفسه إلى Make)
+  RETENTION_HOURS       مدة بقاء الفيديو على GitHub بالساعات (الافتراضي 24)
+  LINK_MAX_MB           أقصى حجم للفيديو في وضع الرابط (الافتراضي 90)
+  RELEASES_REPO / RELEASES_TOKEN   (اختياري) مستودع عام منفصل للفيديوهات بدل مستودع المشروع
+  MAKE_MAX_PAYLOAD_MB   (وضع file فقط، الافتراضي 5 = حد Make.com للـ Webhook)
+  SEND_COVER=1          (اختياري) إرسال الغلاف أيضاً كملف/رابط منفصل
   DUST_BLEND_MODE       (اختياري، الافتراضي screen)
   MOCK_IMAGES=1         (اختياري، للتجربة: صور وهمية بدون Cloudflare)
-  NO_UPLOAD=1           (اختياري، للتجربة: لا إرسال ولا تحديث للتقدم)
+  NO_UPLOAD=1           (اختياري، للتجربة: لا رفع ولا إرسال ولا تحديث للتقدم)
+
+التشغيل:  python main.py            ← إنتاج فيديو ونشره
+          python main.py --cleanup  ← حذف الفيديوهات المنتهية من GitHub فقط
 """
 
 import base64
@@ -29,6 +37,7 @@ import shutil
 import subprocess
 import sys
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import arabic_reshaper
@@ -157,6 +166,14 @@ LOW_W, LOW_H = 720, 1280            # الدقة البديلة للفيديوه
 MIN_KBPS_1080 = float(os.getenv("MIN_KBPS_1080", "1300"))
 # الغلاف مدموج داخل الفيديو دائماً؛ SEND_COVER=1 يرسله أيضاً كملف منفصل باسم cover
 SEND_COVER = os.getenv("SEND_COVER", "").strip() in ("1", "true", "yes")
+
+# --- طريقة التسليم إلى Make: link = رابط الفيديو على GitHub Releases | file = الملف نفسه ---
+DELIVERY_MODE = (os.getenv("DELIVERY_MODE", "link").strip().lower() or "link")
+LINK_MAX_MB = float(os.getenv("LINK_MAX_MB", "90"))          # سقف حجم الفيديو في وضع الرابط
+RETENTION_HOURS = float(os.getenv("RETENTION_HOURS", "24"))  # مدة بقاء الفيديو على GitHub
+RUN_CLEANUP_GRACE_HOURS = 0.5       # هامش عند التنظيف أثناء التشغيل (كي لا يبقى فيديو الأمس 48 ساعة)
+RELEASE_PREFIX = "reel-"            # لا يُحذف إلا ما تبدأ وسومه بهذه البادئة
+GITHUB_API = os.getenv("GITHUB_API_URL", "https://api.github.com").rstrip("/")
 
 PROMPT_SUFFIX = ", vertical 9:16 aspect ratio, cinematic lighting, ultra detailed, no text, no watermark"
 CF_MODEL = "@cf/black-forest-labs/flux-1-schnell"
@@ -745,13 +762,13 @@ def encode_two_pass(src, dst, v_kbps, scale=None):
          "-movflags", "+faststart", dst])
 
 
-def fit_to_payload(master, total, cover_path, out_path):
-    """Make.com يقبل Webhook حتى 5MB فقط. إن كان الفيديو أكبر يُعاد ترميزه بحجم مناسب،
-    وإن لم يكفِ معدل البت بدقة 1080 يُحوَّل إلى 720×1280 للحفاظ على وضوح الصورة."""
-    limit = int(MAKE_MAX_MB * 1024 * 1024)
+def fit_to_payload(master, total, cover_path, out_path, limit_mb, copies, overhead, safety):
+    """يضبط حجم الفيديو تحت السقف limit_mb: إن كان أكبر يُعاد ترميزه (2-pass) بحجم مناسب،
+    وإن لم يكفِ معدل البت بدقة 1080 يُحوَّل إلى 720×1280 للحفاظ على وضوح الصورة.
+    وضع file: السقف هو حد Webhook في Make (5MB). وضع link: سقف أعلى (LINK_MAX_MB)."""
+    limit = int(limit_mb * 1024 * 1024)
     cover_bytes = cover_path.stat().st_size
-    copies = 2 if SEND_COVER else 1        # الغلاف المدموج (+ المنفصل إن فُعِّل)
-    available = int(limit * PAYLOAD_SAFETY) - copies * cover_bytes - PAYLOAD_OVERHEAD
+    available = int(limit * safety) - copies * cover_bytes - overhead
     size = master.stat().st_size
     log(f"   حجم الفيديو الأصلي: {size / 1e6:.2f}MB | المتاح للفيديو: {available / 1e6:.2f}MB")
     if size <= available:
@@ -765,7 +782,7 @@ def fit_to_payload(master, total, cover_path, out_path):
         log(f"   معدل البت الممكن بدقة {W}×{H} هو {v_kbps}kbps فقط (<{int(MIN_KBPS_1080)}) "
             f"← التحويل إلى {LOW_W}×{LOW_H} لصورة أوضح")
     if v_kbps < 600:
-        log(f"   ⚠️ الفيديو طويل جداً لحد {MAKE_MAX_MB}MB (البت ريت {v_kbps}k) — سيُرفع إلى 600k")
+        log(f"   ⚠️ الفيديو طويل جداً لحد {limit_mb:g}MB (البت ريت {v_kbps}k) — سيُرفع إلى 600k")
         v_kbps = 600
     for attempt in range(1, 4):
         log(f"   إعادة ترميز (محاولة {attempt}): {v_kbps}kbps"
@@ -823,9 +840,169 @@ def send_to_make(video_path, cover_path, caption, video_id):
 
 
 # ----------------------------------------------------------------------------
+# GitHub Releases: استضافة الفيديو مؤقتاً (24 ساعة) وإرسال رابطه إلى Make
+# ----------------------------------------------------------------------------
+def gh_settings():
+    repo = (os.getenv("RELEASES_REPO") or os.getenv("GITHUB_REPOSITORY") or "").strip()
+    token = (os.getenv("RELEASES_TOKEN") or os.getenv("GITHUB_TOKEN") or "").strip()
+    if not repo or not token:
+        fail("وضع الرابط يحتاج GITHUB_TOKEN و GITHUB_REPOSITORY (يوفّرهما GitHub Actions)، "
+             "أو RELEASES_REPO و RELEASES_TOKEN إن استخدمت مستودعاً منفصلاً للفيديوهات.")
+    headers = {"Authorization": f"Bearer {token}",
+               "Accept": "application/vnd.github+json",
+               "X-GitHub-Api-Version": "2022-11-28"}
+    return repo, headers
+
+
+def ensure_public_repo(repo, headers):
+    r = requests.get(f"{GITHUB_API}/repos/{repo}", headers=headers, timeout=30)
+    if r.status_code != 200:
+        fail(f"تعذّر الوصول إلى المستودع {repo}: HTTP {r.status_code} {r.text[:150]}")
+    if r.json().get("private"):
+        fail(f"المستودع {repo} خاص (private)، فلن يستطيع Make أو فيسبوك فتح رابط الفيديو. "
+             "اجعله عاماً، أو أنشئ مستودعاً عاماً منفصلاً للفيديوهات وضع اسمه في RELEASES_REPO "
+             "ورمز وصول له في RELEASES_TOKEN.")
+
+
+def verify_public_url(url):
+    """يتأكد أن الرابط يُفتح بدون أي صلاحيات (كما سيفتحه Make)."""
+    for _ in range(3):
+        try:
+            r = requests.get(url, stream=True, timeout=60, allow_redirects=True)
+            ok = r.status_code == 200
+            r.close()
+            if ok:
+                return True
+        except requests.RequestException:
+            pass
+        time.sleep(3)
+    return False
+
+
+def delete_release(repo, headers, rel_id, tag):
+    ok = False
+    try:
+        r = requests.delete(f"{GITHUB_API}/repos/{repo}/releases/{rel_id}", headers=headers, timeout=60)
+        ok = r.status_code in (204, 404)
+        requests.delete(f"{GITHUB_API}/repos/{repo}/git/refs/tags/{tag}", headers=headers, timeout=60)
+    except requests.RequestException as e:
+        log(f"   ⚠️ تعذّر حذف {tag}: {e}")
+    return ok
+
+
+def list_reel_releases(repo, headers):
+    items, page = [], 1
+    while True:
+        r = requests.get(f"{GITHUB_API}/repos/{repo}/releases", headers=headers,
+                         params={"per_page": 100, "page": page}, timeout=60)
+        if r.status_code != 200:
+            raise RuntimeError(f"HTTP {r.status_code}: {r.text[:150]}")
+        batch = r.json()
+        items += [x for x in batch if str(x.get("tag_name", "")).startswith(RELEASE_PREFIX)]
+        if len(batch) < 100:
+            return items
+        page += 1
+
+
+def cleanup_old_releases(repo, headers, grace_hours=0.0, strict=False):
+    """يحذف فيديوهات GitHub التي مضى عليها RETENTION_HOURS ساعة (بوسوم reel- فقط).
+    أثناء الإنتاج لا يُوقف الفشل هنا التشغيل (strict=False) كي لا يضيع تحديث progress."""
+    try:
+        now = datetime.now(timezone.utc)
+        removed = 0
+        for rel in list_reel_releases(repo, headers):
+            ts = rel.get("published_at") or rel.get("created_at") or ""
+            try:
+                age_h = (now - datetime.fromisoformat(ts.replace("Z", "+00:00"))).total_seconds() / 3600
+            except ValueError:
+                continue
+            if age_h >= RETENTION_HOURS - grace_hours:
+                if delete_release(repo, headers, rel["id"], rel["tag_name"]):
+                    removed += 1
+        log(f"   🧹 حُذف {removed} فيديو منتهي الصلاحية (أقدم من {RETENTION_HOURS:g} ساعة)")
+    except (requests.RequestException, RuntimeError) as e:
+        if strict:
+            fail(f"فشل تنظيف GitHub: {e}")
+        log(f"   ⚠️ تعذّر تنظيف الفيديوهات القديمة (غير حرج): {e}")
+
+
+def publish_to_github(video_path, cover_path, video_id):
+    repo, headers = gh_settings()
+    tag = f"{RELEASE_PREFIX}{video_id}-{datetime.now(timezone.utc):%Y%m%d-%H%M%S}"
+    r = requests.post(f"{GITHUB_API}/repos/{repo}/releases", headers=headers, timeout=60, json={
+        "tag_name": tag, "name": f"Reel {video_id}", "draft": False, "prerelease": False,
+        "body": f"تُحذف تلقائياً بعد {RETENTION_HOURS:g} ساعة.",
+    })
+    if r.status_code != 201:
+        fail(f"فشل إنشاء Release على GitHub: HTTP {r.status_code} {r.text[:200]}")
+    rel = r.json()
+    upload_base = rel["upload_url"].split("{")[0]
+
+    def upload(path, name, ctype):
+        last = ""
+        for attempt in range(1, 4):
+            try:
+                with open(path, "rb") as f:
+                    u = requests.post(upload_base, params={"name": name}, data=f, timeout=900,
+                                      headers={**headers, "Content-Type": ctype})
+                if u.status_code == 201:
+                    return u.json()["browser_download_url"]
+                last = f"HTTP {u.status_code}: {u.text[:150]}"
+            except requests.RequestException as e:
+                last = str(e)
+            log(f"   ⚠️ محاولة رفع {attempt} فشلت ({last[:120]})")
+            time.sleep(5 * attempt)
+        raise RuntimeError(last)
+
+    try:
+        video_url = upload(video_path, f"reel_{video_id}.mp4", "video/mp4")
+        cover_url = upload(cover_path, f"cover_{video_id}.jpg", "image/jpeg") if SEND_COVER else ""
+    except RuntimeError as e:
+        delete_release(repo, headers, rel["id"], tag)
+        fail(f"فشل رفع الفيديو إلى GitHub: {e}")
+    if not verify_public_url(video_url):
+        delete_release(repo, headers, rel["id"], tag)
+        fail("رابط الفيديو لا يُفتح علناً (هل المستودع خاص؟). لم يُرسل شيء إلى Make.")
+    return {"repo": repo, "headers": headers, "rel_id": rel["id"], "tag": tag,
+            "video_url": video_url, "cover_url": cover_url}
+
+
+def send_link_to_make(video_url, cover_url, caption, video_id):
+    url = os.getenv("MAKE_WEBHOOK_URL", "").strip()
+    if not url:
+        fail("المتغير MAKE_WEBHOOK_URL مطلوب.")
+    expires = (datetime.now(timezone.utc) + timedelta(hours=RETENTION_HOURS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    payload = {"video_url": video_url, "caption": caption, "video_id": int(video_id),
+               "expires_at": expires}
+    if cover_url:
+        payload["cover_url"] = cover_url
+    last = ""
+    for attempt in range(1, 4):
+        try:
+            r = requests.post(url, json=payload, timeout=60)
+            if 200 <= r.status_code < 300:
+                log(f"   ✅ Make.com ردّ: {r.status_code} {r.text[:80]!r}")
+                return
+            last = f"HTTP {r.status_code}: {r.text[:300]}"
+            if r.status_code < 500 and r.status_code != 429:
+                break
+        except requests.RequestException as e:
+            last = str(e)
+        log(f"   ⚠️ محاولة إرسال {attempt} فشلت ({last[:150]})")
+        time.sleep(8 * attempt)
+    fail(f"فشل الإرسال إلى Make.com: {last}")
+
+
+# ----------------------------------------------------------------------------
 # البرنامج الرئيسي
 # ----------------------------------------------------------------------------
 def main():
+    if "--cleanup" in sys.argv:
+        repo, headers = gh_settings()
+        cleanup_old_releases(repo, headers, strict=True)
+        return
+    if DELIVERY_MODE not in ("link", "file"):
+        fail("DELIVERY_MODE يجب أن يكون link أو file.")
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         fail("FFmpeg غير مثبّت.")
     if not FONT_PATH.exists():
@@ -851,6 +1028,17 @@ def main():
     if not caption:
         log("⚠️ لا يوجد وصف لهذا الفيديو في captions — سيُرسل وصف فارغ.")
     log(f"   عدد المشاهد: {len(scenes)}")
+
+    # فحوص مبكرة كي لا يضيع وقت التوليد إن كان الإعداد ناقصاً
+    link_mode = DELIVERY_MODE == "link"
+    if not NO_UPLOAD:
+        if not os.getenv("MAKE_WEBHOOK_URL", "").strip():
+            fail("المتغير MAKE_WEBHOOK_URL مطلوب.")
+        if link_mode:
+            gh_repo, gh_headers = gh_settings()
+            ensure_public_repo(gh_repo, gh_headers)
+    if not MOCK_IMAGES and not (os.getenv("CF_ACCOUNT_ID", "").strip() and os.getenv("CF_API_TOKEN", "").strip()):
+        fail("المتغيران CF_ACCOUNT_ID و CF_API_TOKEN مطلوبان.")
 
     music_files = pick_files(MUSIC_DIR, {".mp3"})
     if not music_files:
@@ -940,10 +1128,14 @@ def main():
     master = WORK_DIR / "master.mp4"
     compose_final(base, total, dust, music, sfx, boundaries, master)
 
-    # 5) ضبط الحجم لحد Make.com ثم حقن الغلاف
+    # 5) ضبط الحجم ثم حقن الغلاف
     log("\n📦 ضبط الحجم وحقن الغلاف...")
     fitted = WORK_DIR / "fitted.mp4"
-    fit_to_payload(master, total, cover_path, fitted)
+    if link_mode:
+        fit_to_payload(master, total, cover_path, fitted, LINK_MAX_MB, 1, 0, 0.97)
+    else:
+        fit_to_payload(master, total, cover_path, fitted, MAKE_MAX_MB,
+                       2 if SEND_COVER else 1, PAYLOAD_OVERHEAD, PAYLOAD_SAFETY)
     video_id = idx + 1
     final_video = OUT_DIR / f"reel_{video_id}.mp4"
     attach_cover(fitted, cover_path, final_video)
@@ -951,14 +1143,29 @@ def main():
     shutil.copy(cover_path, final_cover)
     log(f"   الناتج: {final_video.name} ({final_video.stat().st_size / 1e6:.2f}MB)")
 
-    # 6) الإرسال
+    # 6) التسليم إلى Make
     if NO_UPLOAD:
-        log("\n⏭️  NO_UPLOAD مفعّل: لا إرسال ولا تحديث للتقدم.")
+        log("\n⏭️  NO_UPLOAD مفعّل: لا رفع ولا إرسال ولا تحديث للتقدم.")
         return
-    log("\n🚀 الإرسال إلى Make.com...")
-    send_to_make(final_video, final_cover, caption, video_id)
 
-    write_progress(idx + 1)
+    if link_mode:
+        log("\n☁️  رفع الفيديو إلى GitHub Releases...")
+        pub = publish_to_github(final_video, final_cover, video_id)
+        log(f"   الرابط: {pub['video_url']}")
+        log("\n🚀 إرسال الرابط إلى Make.com...")
+        try:
+            send_link_to_make(pub["video_url"], pub["cover_url"], caption, video_id)
+        except SystemExit:
+            delete_release(pub["repo"], pub["headers"], pub["rel_id"], pub["tag"])
+            raise
+        write_progress(idx + 1)
+        log("\n🧹 حذف الفيديوهات المنتهية من GitHub...")
+        cleanup_old_releases(pub["repo"], pub["headers"], grace_hours=RUN_CLEANUP_GRACE_HOURS)
+    else:
+        log("\n🚀 الإرسال إلى Make.com...")
+        send_to_make(final_video, final_cover, caption, video_id)
+        write_progress(idx + 1)
+
     log(f"\n✅ تم. progress.txt = {idx + 1}")
 
 
