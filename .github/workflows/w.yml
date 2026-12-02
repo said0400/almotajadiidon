@@ -1,0 +1,23 @@
+name: Test Make Webhook Only
+
+on:
+  workflow_dispatch:
+
+jobs:
+  send-dummy-data:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
+      - name: Generate Dummy Files and Send to Make
+        env:
+          MAKE_WEBHOOK_URL: ${{ secrets.MAKE_WEBHOOK_URL }}
+        run: |
+          ffmpeg -f lavfi -i color=c=black:s=1080x1920:d=2 -c:v libx264 -pix_fmt yuv420p test_video.mp4
+          ffmpeg -f lavfi -i color=c=black:s=1080x1920 -frames:v 1 test_cover.jpg
+          curl -X POST "$MAKE_WEBHOOK_URL" \
+            -F "video=@test_video.mp4;type=video/mp4" \
+            -F "cover=@test_cover.jpg;type=image/jpeg" \
+            -F "caption=إذا كنت تبحث عن الجانب الخفي في علم النفس، أنصحك بمتابعتي #علم_النفس #وعي" \
+            -F "video_id=1"
