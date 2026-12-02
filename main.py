@@ -62,20 +62,39 @@ MAX_SCENES = 6
 
 # --- التوقيت ---
 HOOK_DURATION = 4.0                 # المشهد الأول ثابت
-OUTRO_DURATION = 3.0                # المشهد الختامي (دعوة المتابعة)
+OUTRO_DURATION = 4.0                # المشهد الختامي (دعوة المتابعة)
 WORD_SEC = 0.27
 BASE_SEC = 0.7
 MIN_SCENE = 2.4
 MAX_SCENE = 4.3
 FADE_IN = 0.25
 FADE_OUT = 0.2
-TRANSITION = 0.5                    # مدة الذوبان بين المشاهد (ثانية) — زِدها لإبطاء الانتقال
-TRANSITION_FRAMES = int(round(TRANSITION * FPS))
+# مجموعة الانتقالات: يُختار منها عشوائياً لكل انتقال في كل فيديو (دون تكرار النوع نفسه مرتين متتاليتين)
+# (اسم xfade, المدة بالثواني):  fade تلاشي | fadeblack وميض أسود | slidedown سقوط | slideup صعود
+#   slideleft / slideright تمرير | wipedown / wipeleft مسح.  أنواع أخرى: circleopen, zoomin, pixelize, radial
+TRANSITION_POOL = [
+    ("fade", 0.5), ("fadeblack", 0.5), ("slidedown", 0.5), ("slideup", 0.5),
+    ("slideleft", 0.5), ("slideright", 0.5), ("wipedown", 0.5), ("wipeleft", 0.5),
+]
 LOOP_BLEND = 0.4                    # مدة الذوبان من آخر مشهد إلى أول إطار (حلقة بلا شاشة سوداء)
 
 # --- Ken Burns ---
 ZOOM_AMOUNT = 0.14                  # مقدار التكبير/التصغير
-PAN_ZOOM = 1.18                     # التكبير الثابت أثناء الإزاحة الأفقية
+PAN_ZOOM = 1.18                     # التكبير الثابت أثناء الإزاحة
+RANDOM_SEED = os.getenv("RANDOM_SEED", "").strip()   # اختياري: لتثبيت العشوائية عند التجربة
+
+# حركات الكاميرا: (التكبير، موضع x، موضع y) في البداية ← النهاية. المواضع 0..1 (0.5 = المنتصف)
+_Z0, _Z1 = 1.0, 1.0 + ZOOM_AMOUNT
+MOTIONS = {
+    "zoom_in":    ((_Z0, .5, .5), (_Z1, .5, .5)),               # تقريب
+    "zoom_out":   ((_Z1, .5, .5), (_Z0, .5, .5)),               # تبعيد
+    "pan_right":  ((PAN_ZOOM, 0., .5), (PAN_ZOOM, 1., .5)),     # إزاحة أفقية لليمين
+    "pan_left":   ((PAN_ZOOM, 1., .5), (PAN_ZOOM, 0., .5)),     # إزاحة أفقية لليسار
+    "pan_up":     ((PAN_ZOOM, .5, 1.), (PAN_ZOOM, .5, 0.)),     # إزاحة للأعلى
+    "pan_down":   ((PAN_ZOOM, .5, 0.), (PAN_ZOOM, .5, 1.)),     # إزاحة للأسفل
+    "zoom_in_tl": ((_Z0, .5, .5), (_Z1 + .02, .15, .2)),        # تقريب نحو الأعلى-يسار
+    "zoom_in_br": ((_Z0, .5, .5), (_Z1 + .02, .85, .8)),        # تقريب نحو الأسفل-يمين
+}
 
 # --- النص ---
 GOLD = (255, 205, 75)
@@ -119,7 +138,7 @@ DUST_BLEND_MODE = os.getenv("DUST_BLEND_MODE", "screen").strip() or "screen"
 MUSIC_VOLUME = 0.32
 MUSIC_FADE_IN = 0.2                 # تلاشٍ قصير جداً عند البداية والنهاية كي لا يُسمع قطع عند التكرار
 MUSIC_FADE_OUT = 0.6
-SFX_VOLUME = 0.1                    # 10% من مستوى المؤثر الأصلي (الـ Ducking لا يتأثر بهذا الرقم)
+SFX_VOLUME = 0.03                   # 3% من مستوى المؤثر الأصلي (الـ Ducking لا يتأثر بهذا الرقم)
 SFX_MAX_LEN = 2.0                   # أقصى طول لمقطع المؤثر (ثانية)
 SFX_OFFSET_MS = 0                   # إزاحة المؤثر عن لحظة الانتقال (بالميلي ثانية)
 DUCK_THRESHOLD = 0.03
@@ -131,7 +150,13 @@ DUCK_RELEASE_MS = 600
 MAKE_MAX_MB = float(os.getenv("MAKE_MAX_PAYLOAD_MB", "5"))
 PAYLOAD_SAFETY = 0.92
 PAYLOAD_OVERHEAD = 30_000           # تقدير لحجم الحقول النصية والـ multipart
-AUDIO_KBPS = 192
+AUDIO_KBPS = 192                    # الفيديو الأصلي عالي الجودة
+UPLOAD_AUDIO_KBPS = 128             # عند إعادة الترميز لحد Make: صوت أخف = بتات أكثر للصورة
+LOW_W, LOW_H = 720, 1280            # الدقة البديلة للفيديوهات الطويلة
+# إن كان معدل بت الفيديو الممكن بدقة 1080 أقل من هذا الرقم (kbps) يُحوَّل الفيديو إلى 720×1280
+MIN_KBPS_1080 = float(os.getenv("MIN_KBPS_1080", "1300"))
+# الغلاف مدموج داخل الفيديو دائماً؛ SEND_COVER=1 يرسله أيضاً كملف منفصل باسم cover
+SEND_COVER = os.getenv("SEND_COVER", "").strip() in ("1", "true", "yes")
 
 PROMPT_SUFFIX = ", vertical 9:16 aspect ratio, cinematic lighting, ultra detailed, no text, no watermark"
 CF_MODEL = "@cf/black-forest-labs/flux-1-schnell"
@@ -552,26 +577,42 @@ def scene_frames(k, text, kind="body"):
     return int(round(d * FPS))
 
 
-def ken_burns(k, n, mode=None):
-    mode = k % 3 if mode is None else mode
-    cx, cy = "iw/2-(iw/zoom/2)", "ih/2-(ih/zoom/2)"
-    if mode == 0:       # تكبير للداخل
-        z, x, y = f"1+{ZOOM_AMOUNT}*on/{n}", cx, cy
-    elif mode == 1:     # تصغير للخارج
-        z, x, y = f"{1 + ZOOM_AMOUNT}-{ZOOM_AMOUNT}*on/{n}", cx, cy
-    else:               # إزاحة أفقية ناعمة (الاتجاه يتبدّل في كل مرة)
-        prog = f"on/{n}" if (k // 3) % 2 == 0 else f"(1-on/{n})"
-        z, x, y = f"{PAN_ZOOM}", f"(iw-iw/zoom)*{prog}", cy
-    return f"zoompan=z='{z}':x='{x}':y='{y}':d={n}:s={W}x{H}:fps={FPS}"
+def ken_burns(motion, n):
+    (z0, x0, y0), (z1, x1, y1) = motion
+    den = max(1, n - 1)                       # آخر إطار = نقطة النهاية بالضبط
+    p = f"on/{den}"
+    z = f"{z0:.4f}+({z1:.4f}-{z0:.4f})*{p}"
+    fx = f"({x0:.4f}+({x1:.4f}-{x0:.4f})*{p})"
+    fy = f"({y0:.4f}+({y1:.4f}-{y0:.4f})*{p})"
+    return (f"zoompan=z='{z}':x='(iw-iw/zoom)*{fx}':y='(ih-ih/zoom)*{fy}'"
+            f":d={n}:s={W}x{H}:fps={FPS}")
 
 
-def render_scene(k, bg_path, txt_path, frames, out_path, loop_frame=None, mode=None, nominal=None):
+def pick_motions(count, rng):
+    """حركات عشوائية دون تكرار أي من آخر حركتين (فلا يظهر نمط مثل أ-ب-أ)."""
+    names = []
+    for _ in range(count):
+        choice = rng.choice([m for m in MOTIONS if m not in names[-2:]])
+        names.append(choice)
+    return names
+
+
+def pick_transitions(count, rng):
+    """انتقالات عشوائية دون تكرار أي من آخر انتقالين."""
+    out = []
+    for _ in range(count):
+        recent = [t[0] for t in out[-2:]]
+        out.append(rng.choice([t for t in TRANSITION_POOL if t[0] not in recent]))
+    return out
+
+
+def render_scene(motion, bg_path, txt_path, frames, out_path, loop_frame=None, nominal=None):
     """loop_frame: أول إطار من الفيديو؛ يُذاب فيه آخر مشهد ليتطابق الإطار الأخير مع الأول."""
     d = frames / FPS                              # الطول الفعلي (قد يتضمن ذيلاً للذوبان)
     d_nom = (nominal or frames) / FPS             # المدة الأصلية للمشهد
     fo = LOOP_BLEND if loop_frame else FADE_OUT
     fg = (
-        f"[0:v]{ken_burns(k, frames, mode)},"
+        f"[0:v]{ken_burns(motion, frames)},"
         f"eq=contrast=1.08:saturation=1.12:gamma=0.98,"
         f"vignette=angle=PI/4,format=yuv420p[bg];"
         f"[1:v]format=rgba,fade=t=in:st=0:d={FADE_IN}:alpha=1,"
@@ -596,9 +637,9 @@ def render_scene(k, bg_path, txt_path, frames, out_path, loop_frame=None, mode=N
                "-pix_fmt", "yuv420p", "-an", out_path])
 
 
-def join_clips(clips, frames_list, out_path):
-    """يضم المشاهد بذوبان ناعم (xfade). كل مقطع (عدا الأخير) أطول بمقدار TRANSITION،
-    فتبقى لحظات بداية المشاهد والمدة الكلية كما هي تماماً."""
+def join_clips(clips, frames_list, trans, out_path):
+    """يضم المشاهد بانتقالات xfade متنوعة. كل مقطع (عدا الأخير) أطول بمقدار مدة الانتقال
+    التالي، فتبقى لحظات بداية المشاهد والمدة الكلية كما هي تماماً."""
     cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
     for c in clips:
         cmd += ["-i", c]
@@ -608,8 +649,9 @@ def join_clips(clips, frames_list, out_path):
     parts, prev, start = [], "[0:v]", 0.0
     for i in range(1, len(clips)):
         start += frames_list[i - 1] / FPS
+        name, dur = trans[i - 1]
         label = f"[x{i}]" if i < len(clips) - 1 else "[vout]"
-        parts.append(f"{prev}[{i}:v]xfade=transition=fade:duration={TRANSITION}:"
+        parts.append(f"{prev}[{i}:v]xfade=transition={name}:duration={dur}:"
                      f"offset={start:.4f}{label}")
         prev = label
     run(cmd + ["-filter_complex", ";".join(parts), "-map", prev, "-r", FPS,
@@ -690,36 +732,45 @@ def compose_final(base, total, dust, music, sfx, boundaries, out_path):
     run(cmd)
 
 
-def encode_two_pass(src, dst, v_kbps):
+def encode_two_pass(src, dst, v_kbps, scale=None):
     passlog = WORK_DIR / "x264_2pass"
-    common = ["-c:v", "libx264", "-preset", "medium", "-b:v", f"{v_kbps}k",
+    vf = ["-vf", f"scale={scale[0]}:{scale[1]}:flags=lanczos"] if scale else []
+    common = [*vf, "-c:v", "libx264", "-preset", "medium", "-b:v", f"{v_kbps}k",
               "-maxrate", f"{int(v_kbps * 1.4)}k", "-bufsize", f"{int(v_kbps * 2)}k",
               "-pix_fmt", "yuv420p", "-r", FPS, "-passlogfile", passlog]
     run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", src, *common,
          "-pass", "1", "-an", "-f", "null", os.devnull])
     run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", src, *common,
-         "-pass", "2", "-c:a", "aac", "-b:a", f"{AUDIO_KBPS}k", "-ar", "44100",
+         "-pass", "2", "-c:a", "aac", "-b:a", f"{UPLOAD_AUDIO_KBPS}k", "-ar", "44100",
          "-movflags", "+faststart", dst])
 
 
 def fit_to_payload(master, total, cover_path, out_path):
-    """Make.com يقبل Webhook حتى 5MB فقط، فإن كان الفيديو أكبر يُعاد ترميزه بحجم مناسب."""
+    """Make.com يقبل Webhook حتى 5MB فقط. إن كان الفيديو أكبر يُعاد ترميزه بحجم مناسب،
+    وإن لم يكفِ معدل البت بدقة 1080 يُحوَّل إلى 720×1280 للحفاظ على وضوح الصورة."""
     limit = int(MAKE_MAX_MB * 1024 * 1024)
     cover_bytes = cover_path.stat().st_size
-    # الغلاف يُرسل مرتين: داخل الفيديو (attached_pic) وكملف مستقل
-    available = int(limit * PAYLOAD_SAFETY) - 2 * cover_bytes - PAYLOAD_OVERHEAD
+    copies = 2 if SEND_COVER else 1        # الغلاف المدموج (+ المنفصل إن فُعِّل)
+    available = int(limit * PAYLOAD_SAFETY) - copies * cover_bytes - PAYLOAD_OVERHEAD
     size = master.stat().st_size
     log(f"   حجم الفيديو الأصلي: {size / 1e6:.2f}MB | المتاح للفيديو: {available / 1e6:.2f}MB")
     if size <= available:
         shutil.copy(master, out_path)
+        log(f"   يناسب الحد كما هو — الدقة {W}×{H} بلا ضغط إضافي")
         return
-    v_kbps = int((available * 8 / total / 1000) * 0.96 - AUDIO_KBPS)
+    v_kbps = int((available * 8 / total / 1000) * 0.96 - UPLOAD_AUDIO_KBPS)
+    scale = None
+    if v_kbps < MIN_KBPS_1080:
+        scale = (LOW_W, LOW_H)
+        log(f"   معدل البت الممكن بدقة {W}×{H} هو {v_kbps}kbps فقط (<{int(MIN_KBPS_1080)}) "
+            f"← التحويل إلى {LOW_W}×{LOW_H} لصورة أوضح")
     if v_kbps < 600:
         log(f"   ⚠️ الفيديو طويل جداً لحد {MAKE_MAX_MB}MB (البت ريت {v_kbps}k) — سيُرفع إلى 600k")
         v_kbps = 600
     for attempt in range(1, 4):
-        log(f"   إعادة ترميز بحجم مستهدف (محاولة {attempt}): {v_kbps}kbps")
-        encode_two_pass(master, out_path, v_kbps)
+        log(f"   إعادة ترميز (محاولة {attempt}): {v_kbps}kbps"
+            f"{' @ ' + str(LOW_W) + '×' + str(LOW_H) if scale else ''}")
+        encode_two_pass(master, out_path, v_kbps, scale)
         size = out_path.stat().st_size
         log(f"   الحجم الناتج: {size / 1e6:.2f}MB")
         if size <= available:
@@ -743,17 +794,17 @@ def send_to_make(video_path, cover_path, caption, video_id):
     url = os.getenv("MAKE_WEBHOOK_URL", "").strip()
     if not url:
         fail("المتغير MAKE_WEBHOOK_URL مطلوب.")
-    total = video_path.stat().st_size + cover_path.stat().st_size
-    log(f"   حجم الإرسال التقريبي: {total / 1e6:.2f}MB")
+    total = video_path.stat().st_size + (cover_path.stat().st_size if SEND_COVER else 0)
+    log(f"   حجم الإرسال التقريبي: {total / 1e6:.2f}MB (الغلاف مدموج داخل الفيديو"
+        f"{' + مرسل منفصلاً' if SEND_COVER else ''})")
 
     last = ""
     for attempt in range(1, 4):
         try:
             with open(video_path, "rb") as fv, open(cover_path, "rb") as fc:
-                files = {
-                    "video": (f"reel_{video_id}.mp4", fv, "video/mp4"),
-                    "cover": (f"cover_{video_id}.jpg", fc, "image/jpeg"),
-                }
+                files = {"video": (f"reel_{video_id}.mp4", fv, "video/mp4")}
+                if SEND_COVER:
+                    files["cover"] = (f"cover_{video_id}.jpg", fc, "image/jpeg")
                 data = {"caption": caption, "video_id": str(video_id)}
                 r = requests.post(url, files=files, data=data, timeout=300)
             if 200 <= r.status_code < 300:
@@ -841,12 +892,19 @@ def main():
 
     # 2) طبقات النص + 3) مقاطع المشاهد (+ المشهد الختامي بنفس صورة المشهد الأول)
     log("\n🎬 بناء المشاهد...")
+    rng = random.Random(RANDOM_SEED) if RANDOM_SEED else random.Random()
+    motion_names = pick_motions(len(scenes), rng)
     plan = []
     for k, sc in enumerate(scenes):
         plan.append({"n": sc["n"], "text": sc["text"], "kind": "hook" if k == 0 else "body",
-                     "bg": bg_paths[k], "mode": None})
+                     "bg": bg_paths[k], "motion": MOTIONS[motion_names[k]]})
+    # الختام: نفس صورة المشهد الأول وحركته معكوسة، فينتهي عند أول إطار تماماً → حلقة سلسة
+    start0, end0 = plan[0]["motion"]
     plan.append({"n": "ختام", "text": OUTRO_TEXT, "kind": "outro",
-                 "bg": bg_paths[0], "mode": 1})     # تصغير بطيء ينتهي عند وضع أول إطار → حلقة سلسة
+                 "bg": bg_paths[0], "motion": (end0, start0)})
+    trans = pick_transitions(len(plan) - 1, rng)
+    log("   حركات المشاهد: " + " ، ".join(motion_names) + " ، (ختام: عكس الأول)")
+    log("   الانتقالات: " + " ، ".join(t[0] for t in trans))
 
     clips, frames_list = [], []
     first_frame = None
@@ -857,8 +915,9 @@ def main():
         build_text_layer(sc["text"], sc["kind"], txt_path)
         clip = WORK_DIR / f"scene_{k}.mp4"
         loop_frame = first_frame if k == len(plan) - 1 else None   # الختام يذوب في أول إطار
-        extra = TRANSITION_FRAMES if k < len(plan) - 1 else 0     # ذيل للذوبان في المشهد التالي
-        render_scene(k, sc["bg"], txt_path, frames + extra, clip, loop_frame, sc["mode"],
+        extra = (int(round(trans[k][1] * FPS))                     # ذيل للانتقال إلى المشهد التالي
+                 if k < len(plan) - 1 else 0)
+        render_scene(sc["motion"], sc["bg"], txt_path, frames + extra, clip, loop_frame,
                      nominal=frames)
         if k == 0:
             first_frame = WORK_DIR / "first_frame.png"
@@ -877,7 +936,7 @@ def main():
     # 4) الدمج والصوت
     log("\n🎞️  الدمج النهائي (غبار + موسيقى + مؤثرات)...")
     base = WORK_DIR / "base.mp4"
-    join_clips(clips, frames_list, base)
+    join_clips(clips, frames_list, trans, base)
     master = WORK_DIR / "master.mp4"
     compose_final(base, total, dust, music, sfx, boundaries, master)
 
