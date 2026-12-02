@@ -15,7 +15,9 @@
   CF_ACCOUNT_ID, CF_API_TOKEN, MAKE_WEBHOOK_URL   (من GitHub Secrets)
   DELIVERY_MODE         link (الافتراضي: رابط عبر GitHub Releases) | file (إرسال الملف نفسه إلى Make)
   RETENTION_HOURS       مدة بقاء الفيديو على GitHub بالساعات (الافتراضي 24)
-  LINK_MAX_MB           أقصى حجم للفيديو في وضع الرابط (الافتراضي 90)
+  LINK_TARGET_MB        الحجم المفضّل للفيديو في وضع الرابط (الافتراضي 3 ميجابايت)
+  LINK_MAX_MB           السقف الصارم لحجم الفيديو (الافتراضي 5 ميجابايت)
+  MIN_VIDEO_KBPS        أدنى معدل بت للصورة بدقة 1080 (الافتراضي 900)؛ يُتجاوز الحجم المفضّل لأجله حتى السقف
   RELEASES_REPO / RELEASES_TOKEN   (اختياري) مستودع عام منفصل للفيديوهات بدل مستودع المشروع
   MAKE_MAX_PAYLOAD_MB   (وضع file فقط، الافتراضي 5 = حد Make.com للـ Webhook)
   SEND_COVER=1          (اختياري) إرسال الغلاف أيضاً كملف/رابط منفصل
@@ -160,7 +162,7 @@ MAKE_MAX_MB = float(os.getenv("MAKE_MAX_PAYLOAD_MB", "5"))
 PAYLOAD_SAFETY = 0.92
 PAYLOAD_OVERHEAD = 30_000           # تقدير لحجم الحقول النصية والـ multipart
 AUDIO_KBPS = 192                    # الفيديو الأصلي عالي الجودة
-UPLOAD_AUDIO_KBPS = 128             # عند إعادة الترميز لحد Make: صوت أخف = بتات أكثر للصورة
+UPLOAD_AUDIO_KBPS = 96              # عند ضغط الفيديو للرفع: صوت أخف = بتات أكثر للصورة
 LOW_W, LOW_H = 720, 1280            # الدقة البديلة للفيديوهات الطويلة
 # إن كان معدل بت الفيديو الممكن بدقة 1080 أقل من هذا الرقم (kbps) يُحوَّل الفيديو إلى 720×1280
 MIN_KBPS_1080 = float(os.getenv("MIN_KBPS_1080", "1300"))
@@ -169,7 +171,11 @@ SEND_COVER = os.getenv("SEND_COVER", "").strip() in ("1", "true", "yes")
 
 # --- طريقة التسليم إلى Make: link = رابط الفيديو على GitHub Releases | file = الملف نفسه ---
 DELIVERY_MODE = (os.getenv("DELIVERY_MODE", "link").strip().lower() or "link")
-LINK_MAX_MB = float(os.getenv("LINK_MAX_MB", "90"))          # سقف حجم الفيديو في وضع الرابط
+# الأحجام بالميجابايت العشرية (1MB = مليون بايت) لتبقى آمنة تحت حد 5MB أياً كان تعريفه
+LINK_TARGET_MB = float(os.getenv("LINK_TARGET_MB", "3"))     # الحجم المفضّل
+LINK_MAX_MB = float(os.getenv("LINK_MAX_MB", "5"))           # سقف صارم لا يُتجاوز
+MIN_VIDEO_KBPS = float(os.getenv("MIN_VIDEO_KBPS", "900"))   # أدنى جودة للصورة بدقة 1080
+EMBED_COVER_W, EMBED_COVER_H = 720, 1280                     # الغلاف المدموج أخف كي لا يستهلك الحجم
 RETENTION_HOURS = float(os.getenv("RETENTION_HOURS", "24"))  # مدة بقاء الفيديو على GitHub
 RUN_CLEANUP_GRACE_HOURS = 0.5       # هامش عند التنظيف أثناء التشغيل (كي لا يبقى فيديو الأمس 48 ساعة)
 RELEASE_PREFIX = "reel-"            # لا يُحذف إلا ما تبدأ وسومه بهذه البادئة
@@ -752,7 +758,8 @@ def compose_final(base, total, dust, music, sfx, boundaries, out_path):
 def encode_two_pass(src, dst, v_kbps, scale=None):
     passlog = WORK_DIR / "x264_2pass"
     vf = ["-vf", f"scale={scale[0]}:{scale[1]}:flags=lanczos"] if scale else []
-    common = [*vf, "-c:v", "libx264", "-preset", "medium", "-b:v", f"{v_kbps}k",
+    common = [*vf, "-c:v", "libx264", "-preset", "slow", "-x264-params", "aq-mode=3",
+              "-b:v", f"{v_kbps}k",
               "-maxrate", f"{int(v_kbps * 1.4)}k", "-bufsize", f"{int(v_kbps * 2)}k",
               "-pix_fmt", "yuv420p", "-r", FPS, "-passlogfile", passlog]
     run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", src, *common,
@@ -794,6 +801,36 @@ def fit_to_payload(master, total, cover_path, out_path, limit_mb, copies, overhe
             return
         v_kbps = max(300, int(v_kbps * available / size * 0.94))
     log("   ⚠️ تعذّر النزول تحت الحد المطلوب؛ سنحاول الإرسال على أي حال.")
+
+
+def fit_for_link(master, total, cover_path, out_path):
+    """وضع الرابط: يُضغط الفيديو دائماً بدقة 1080×1920 (بلا تصغير).
+    الهدف LINK_TARGET_MB (3MB)، لكن إن كان ذلك يُنزل جودة الصورة تحت MIN_VIDEO_KBPS
+    يُسمح بحجم أكبر حتى السقف الصارم LINK_MAX_MB (5MB) الذي لا يُتجاوز أبداً."""
+    cover_bytes = cover_path.stat().st_size       # الغلاف المدموج يدخل في حجم الملف
+    target = int(LINK_TARGET_MB * 1_000_000 * 0.97) - cover_bytes
+    cap = int(LINK_MAX_MB * 1_000_000 * 0.97) - cover_bytes
+    size = master.stat().st_size
+
+    def kbps(budget):
+        return int((budget * 8 / total / 1000) * 0.96 - UPLOAD_AUDIO_KBPS)
+
+    v_target, v_cap = kbps(target), kbps(cap)
+    v_kbps = int(min(max(v_target, MIN_VIDEO_KBPS), v_cap))
+    log(f"   الأصلي {size / 1e6:.1f}MB | معدل البت لـ {LINK_TARGET_MB:g}MB: {v_target}kbps"
+        f" | السقف {LINK_MAX_MB:g}MB: {v_cap}kbps | المختار: {v_kbps}kbps")
+    if v_kbps < MIN_VIDEO_KBPS:
+        log(f"   ⚠️ الفيديو طويل: لا يتسع {LINK_MAX_MB:g}MB بمعدل {int(MIN_VIDEO_KBPS)}kbps "
+            f"— الأولوية للسقف الصارم ({v_kbps}kbps)")
+    for attempt in range(1, 4):
+        log(f"   ضغط الفيديو (محاولة {attempt}): {v_kbps}kbps @ {W}×{H}")
+        encode_two_pass(master, out_path, v_kbps)
+        out_size = out_path.stat().st_size
+        log(f"   الحجم الناتج: {out_size / 1e6:.2f}MB")
+        if out_size <= cap:
+            return
+        v_kbps = max(300, int(v_kbps * cap / out_size * 0.94))
+    log("   ⚠️ تعذّر النزول تحت السقف؛ سنحاول المتابعة على أي حال.")
 
 
 def attach_cover(video, cover, out_path):
@@ -1077,6 +1114,8 @@ def main():
     # الغلاف: المشهد الأول نظيف تماماً
     cover_path = WORK_DIR / "cover.jpg"
     cover_fit(raw_first, W, H).save(cover_path, "JPEG", quality=88, optimize=True)
+    cover_embed = WORK_DIR / "cover_embed.jpg"          # نسخة أخف للدمج داخل الفيديو
+    cover_fit(raw_first, EMBED_COVER_W, EMBED_COVER_H).save(cover_embed, "JPEG", quality=82, optimize=True)
 
     # 2) طبقات النص + 3) مقاطع المشاهد (+ المشهد الختامي بنفس صورة المشهد الأول)
     log("\n🎬 بناء المشاهد...")
@@ -1132,13 +1171,13 @@ def main():
     log("\n📦 ضبط الحجم وحقن الغلاف...")
     fitted = WORK_DIR / "fitted.mp4"
     if link_mode:
-        fit_to_payload(master, total, cover_path, fitted, LINK_MAX_MB, 1, 0, 0.97)
+        fit_for_link(master, total, cover_embed, fitted)
     else:
-        fit_to_payload(master, total, cover_path, fitted, MAKE_MAX_MB,
+        fit_to_payload(master, total, cover_embed, fitted, MAKE_MAX_MB,
                        2 if SEND_COVER else 1, PAYLOAD_OVERHEAD, PAYLOAD_SAFETY)
     video_id = idx + 1
     final_video = OUT_DIR / f"reel_{video_id}.mp4"
-    attach_cover(fitted, cover_path, final_video)
+    attach_cover(fitted, cover_embed, final_video)
     final_cover = OUT_DIR / f"cover_{video_id}.jpg"
     shutil.copy(cover_path, final_cover)
     log(f"   الناتج: {final_video.name} ({final_video.stat().st_size / 1e6:.2f}MB)")
