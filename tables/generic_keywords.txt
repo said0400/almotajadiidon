@@ -1,0 +1,90 @@
+# كلمات عامة تُستعمل إن لم يُوجد مقطع بكلمات الجدول (كلمة أو عبارة قصيرة في كل سطر).
+# الأسطر التي تبدأ بـ # تُتجاهل. كل مشهد يختار منها عشوائياً، فكلما زاد التنوع قلّ التكرار.
+
+# --- ليل وظلام ---
+dark moody atmosphere
+night city lights
+empty street night
+lonely road night
+dark alley rain
+city skyline night
+neon lights night
+streetlight fog
+dark corridor
+night traffic blur
+
+# --- مطر وضباب ---
+rain on window night
+rain drops glass
+foggy forest
+mountain mist
+sunrise fog
+misty lake morning
+storm clouds
+thunder lightning sky
+heavy rain city
+fog rolling hills
+
+# --- سماء ونجوم ---
+starry night sky
+milky way timelapse
+moonlight clouds
+dark clouds timelapse
+night sky stars
+full moon night
+clouds moving fast
+aurora night sky
+galaxy space
+sunset sky colors
+
+# --- ماء وبحر ---
+ocean waves night
+dark water ripples
+calm lake reflection
+waves crashing rocks
+underwater light rays
+river flowing forest
+water drops slow motion
+sea fog dawn
+
+# --- ضوء وظلال ---
+silhouette sunset
+silhouette person window
+light rays dust
+sunlight through trees
+shadow wall moving
+candle flame dark
+lantern light night
+window light curtain
+golden hour light
+open door light
+
+# --- دخان وجزيئات ---
+smoke dark background
+abstract particles dark
+ink in water
+fire sparks night
+light bokeh dark
+dust particles light
+abstract waves dark
+glowing lines abstract
+
+# --- طبيعة هادئة ---
+forest path morning
+mountains clouds
+desert dunes wind
+snow falling night
+leaves falling autumn
+tree silhouette sky
+field wind grass
+lonely tree fog
+
+# --- رمزية (تأمل وغموض) ---
+clock ticking time
+hourglass sand
+mirror reflection dark
+old door fog
+empty chair room
+spiral staircase
+chess pieces dark
+compass old map
