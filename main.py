@@ -4,8 +4,9 @@
 أتمتة إنتاج ريلز علم النفس (1080x1920) ونشرها عبر Make.com
 
 الخطوات:
-  1. قراءة رقم الصف من progress.txt وسحب الصف من الجداول الثلاثة.
-  2. توليد صورة لكل مشهد عبر Cloudflare Workers AI (flux-1-schnell).
+  1. قراءة رقم الصف من progress.txt وسحب الصف من الجدول الموحّد tables/master.xlsx أو .csv.
+  2. المشهد الأول: صورة من Cloudflare Workers AI (flux-1-schnell). بقية المشاهد والختام: مقاطع
+     من Pexels/Pixabay بكلمات الجدول (ثم كلمات عامة)، تُقصّ 9:16 وتُسرَّع وتُلوَّن.
   3. بناء طبقة نص شفافة مستقلة لكل مشهد (PNG RGBA).
   4. مونتاج FFmpeg: حركة عشوائية + انتقالات عشوائية + النص + الغبار + الصوت.
   5. رفع الفيديو إلى GitHub Releases (يُحذف بعد 24 ساعة) وإرسال رابطه إلى Make.com.
@@ -13,6 +14,8 @@
 
 متغيرات البيئة:
   CF_ACCOUNT_ID, CF_API_TOKEN, MAKE_WEBHOOK_URL   (من GitHub Secrets)
+  PEXELS_API_KEY, PIXABAY_API_KEY   (مفتاح واحد على الأقل لجلب مقاطع الفيديو)
+  APPEND_CREDITS=1      (اختياري) يضيف أسماء المصوّرين إلى نهاية الوصف
   DELIVERY_MODE         link (الافتراضي: رابط عبر GitHub Releases) | file (إرسال الملف نفسه إلى Make)
   RETENTION_HOURS       مدة بقاء الفيديو على GitHub بالساعات (الافتراضي 24)
   LINK_TARGET_MB        الحجم المفضّل للفيديو في وضع الرابط (الافتراضي 3 ميجابايت)
@@ -45,6 +48,7 @@ from pathlib import Path
 import arabic_reshaper
 import pandas as pd
 import requests
+import stock
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 try:
@@ -73,7 +77,8 @@ MAX_SCENES = 6
 
 # --- التوقيت ---
 HOOK_DURATION = 4.0                 # المشهد الأول ثابت
-OUTRO_DURATION = 4.0                # المشهد الختامي (دعوة المتابعة)
+OUTRO_MIN_DURATION = 3.5            # المشهد الختامي: نفس معادلة الكلمات لكن بحدّين خاصّين
+OUTRO_MAX_DURATION = 5.0
 WORD_SEC = 0.27
 BASE_SEC = 0.7
 MIN_SCENE = 2.4
@@ -119,12 +124,8 @@ MAX_BLOCK_H = 820
 TEXT_CENTER_Y = 0.50                # مركز كتلة النص (نسبة من الارتفاع)
 # المشاهد 2+: الكلمات التي قبل النقطتين (:) تُلوَّن بالأصفر والباقي أبيض
 YELLOW = (255, 225, 40)             # أصفر ساطع لعبارة المتابعة فوق الأحمر
-# كل سطر من الأسطر التالية يبدأ في سطر جديد (الإيموجي لا يُرسم داخل الفيديو؛ ضعه في الوصف)
-OUTRO_TEXT = ("إذا كنت مهتمًا بخفايا علم النفس\n"
-              "وأسرار البشر،\n"
-              "فأنصحك بمتابعتي…\n"
-              "هنا ستكتشف ما لا يراه الآخرون.")
-OUTRO_YELLOW_PHRASE = "فأنصحك بمتابعتي"
+# نص الختام الاحتياطي إن كان عمود «الختام» فارغاً (الإيموجي لا يُرسم داخل الفيديو؛ ضعه في الوصف)
+OUTRO_FALLBACK_TEXT = "تابع الصفحة لمزيد من أسرار علم النفس"
 OUTRO_FONT_SIZE = 66
 OUTRO_TEXT_W = 900
 OUTRO_PAD_X = 64
@@ -140,6 +141,16 @@ BAR_GLOW_BLUR = 20
 GRAD_ALPHA = 0.72                   # أقصى عتامة للتدرج الأسود
 GRAD_PAD = 150
 GRAD_RAMP = 190
+
+# --- مقاطع الفيديو (Pexels/Pixabay) ---
+CLIP_SPEED = 1.2                    # تسريع المقاطع قليلاً
+CLIP_MARGIN = 0.6                   # ثوانٍ إضافية تُطلب من المقطع كاحتياط
+VBG_W, VBG_H = W * 3 // 2, H * 3 // 2   # دقة العمل قبل التحريك (1.5× لتقليل الاهتزاز)
+# فلتر الألوان الموحّد (داكن بارد): تباين أعلى، تشبّع أقل، ميل خفيف للأزرق
+GRADE = ("eq=contrast=1.12:saturation=0.82:gamma=0.96:brightness=-0.02,"
+         "colorbalance=rs=-0.03:bs=0.06:rm=-0.02:bm=0.04:bh=0.03")
+HISTORY_FILE = ROOT / "used_clips.txt"   # مقاطع استُخدمت سابقاً (يُحفظ مع progress.txt)
+APPEND_CREDITS = os.getenv("APPEND_CREDITS", "").strip() in ("1", "true", "yes")
 
 # --- الغبار ---
 DUST_OPACITY = 0.28
@@ -237,24 +248,33 @@ def load_table(name):
 
 
 def norm_col(c):
-    return re.sub(r"[\s_\-]+", "", str(c)).translate(AR_DIGITS).lower()
+    """يوحّد اسم العمود: بلا مسافات أو رموز، أرقام لاتينية، أحرف صغيرة."""
+    return re.sub(r"[\W_]+", "", str(c)).translate(AR_DIGITS).lower()
 
 
-def find_scene_col(df, n):
-    targets = {norm_col(f"المشهد {n}"), norm_col(f"scene {n}")}
+def aliases(*names):
+    return {norm_col(n) for n in names}
+
+
+# أسماء الأعمدة المعتمدة (والأسماء البديلة المقبولة)
+COL_ID = aliases("id", "الرقم", "الرقم (id)", "رقم")
+COL_CAPTION = aliases("الوصف", "caption", "الوصف (caption)", "description", "captions")
+COL_HOOK = aliases("المشهد 1", "scene 1")
+COL_HOOK_PROMPT = aliases("برومبت 1", "برومبت المشهد 1", "prompt 1", "prompt")
+COL_OUTRO = aliases("الختام", "مشهد الختام", "outro")
+COL_OUTRO_KW = aliases("كلمات الختام", "كلمات مشهد الختام", "outro keywords")
+
+
+def scene_cols(n):
+    return (aliases(f"المشهد {n}", f"scene {n}"),
+            aliases(f"كلمات {n}", f"كلمات المشهد {n}", f"keywords {n}", f"kw {n}"))
+
+
+def find_col(df, wanted):
     for c in df.columns:
-        if norm_col(c) in targets:
+        if norm_col(c) in wanted:
             return c
     return None
-
-
-def find_caption_col(df):
-    cands = {norm_col(x) for x in
-             ("الوصف", "الوصف والهاشتاغات", "وصف", "caption", "captions", "description")}
-    for c in df.columns:
-        if norm_col(c) in cands:
-            return c
-    return df.columns[0]
 
 
 def clean(v):
@@ -269,23 +289,45 @@ def clean(v):
     return "" if s.lower() in EMPTY_MARKS else s
 
 
-def get_scenes(df_scripts, df_prompts, idx):
-    scenes = []
-    for n in range(1, MAX_SCENES + 1):
-        c_s = find_scene_col(df_scripts, n)
-        if c_s is None:
-            continue
-        text = clean(df_scripts.iloc[idx][c_s])
-        if not text:
-            continue
-        c_p = find_scene_col(df_prompts, n)
-        prompt = clean(df_prompts.iloc[idx][c_p]) if c_p is not None else ""
-        if not prompt:
-            fail(f"المشهد {n} في الصف {idx + 1} له نص لكن لا يوجد له برومبت في prompts.")
-        scenes.append({"n": n, "text": text, "prompt": prompt})
-    if not scenes:
-        fail(f"الصف {idx + 1} في scripts لا يحتوي أي مشهد.")
-    return scenes
+def get_row(df, idx):
+    """يحوّل صف الجدول الموحّد إلى: الوصف، رقم الفيديو، وقائمة المشاهد (عنوان + نقاط + ختام)."""
+    def cell(wanted):
+        c = find_col(df, wanted)
+        return clean(df.iloc[idx][c]) if c is not None else ""
+
+    hook = cell(COL_HOOK)
+    if not hook:
+        fail(f"عمود «المشهد 1» (العنوان) فارغ أو غير موجود في الصف {idx + 1}.")
+    prompt = cell(COL_HOOK_PROMPT)
+    if not prompt and not MOCK_IMAGES:
+        fail(f"عمود «برومبت 1» فارغ أو غير موجود في الصف {idx + 1}.")
+    scenes = [{"n": 1, "kind": "hook", "text": hook, "prompt": prompt}]
+    for n in range(2, MAX_SCENES + 1):
+        text_cols, kw_cols = scene_cols(n)
+        text = cell(text_cols)
+        if text:
+            scenes.append({"n": n, "kind": "body", "text": text, "keywords": cell(kw_cols)})
+    scenes.append({"n": "ختام", "kind": "outro", "text": cell(COL_OUTRO) or OUTRO_FALLBACK_TEXT,
+                   "keywords": cell(COL_OUTRO_KW)})
+    try:
+        video_id = int(float(cell(COL_ID)))
+    except ValueError:
+        video_id = idx + 1
+    return {"caption": cell(COL_CAPTION), "video_id": video_id, "scenes": scenes}
+
+
+def read_used():
+    if not HISTORY_FILE.exists():
+        return set()
+    return {ln.strip() for ln in HISTORY_FILE.read_text(encoding="utf-8").splitlines() if ln.strip()}
+
+
+def append_used(keys):
+    if not keys:
+        return
+    with open(HISTORY_FILE, "a", encoding="utf-8") as f:
+        for k in sorted(keys):
+            f.write(k + "\n")
 
 
 # ----------------------------------------------------------------------------
@@ -346,6 +388,20 @@ def generate_image(prompt, out_path):
     fail(f"فشل توليد الصورة عبر Cloudflare: {last}")
 
 
+def ai_image(prompt, n, out_path):
+    """صورة ذكاء اصطناعي (أو صورة وهمية في وضع التجربة)."""
+    if MOCK_IMAGES:
+        mock_image(n, out_path)
+    else:
+        generate_image(prompt, out_path)
+
+
+def prepare_bg(img, out_path):
+    bg = cover_fit(img, BG_W, BG_H).filter(ImageFilter.UnsharpMask(radius=2, percent=50, threshold=3))
+    bg.save(out_path, "JPEG", quality=95)
+    return out_path
+
+
 def cover_fit(img, tw, th):
     scale = max(tw / img.width, th / img.height)
     nw, nh = math.ceil(img.width * scale), math.ceil(img.height * scale)
@@ -383,7 +439,7 @@ def strip_emoji(text):
 
 def make_tokens(text, kind):
     """يقسّم النص إلى وحدات مع تحديد الكلمات الصفراء حسب نوع المشهد."""
-    if kind == "body":
+    if kind in ("body", "outro"):
         m = re.search(r"[:：]", text)
         if m:
             before = text[:m.end()].split()
@@ -393,15 +449,6 @@ def make_tokens(text, kind):
             log(f"   ⚠️ لا توجد نقطتان (:) في النص «{text[:30]}…» — لن تُلوَّن أي كلمة بالأصفر")
             words = text.split()
             flags = [False] * len(words)
-    elif kind == "outro":
-        words = text.split()
-        flags = [False] * len(words)
-        phrase = OUTRO_YELLOW_PHRASE.split()
-        stripped = [w.strip(PUNCT) for w in words]
-        for i in range(len(words) - len(phrase) + 1):
-            if stripped[i:i + len(phrase)] == phrase:
-                for j in range(len(phrase)):
-                    flags[i + j] = True
     else:                                     # hook
         words = text.split()
         flags = [True] * len(words)
@@ -413,14 +460,6 @@ def make_tokens(text, kind):
             tokens[-1]["text"] += " " + w      # دمج الكلمات اللاتينية المتتالية في وحدة واحدة
         else:
             tokens.append({"text": w, "gold": gold})
-    if kind == "outro":                        # عبارة المتابعة تبقى متصلة على سطر واحد
-        merged = []
-        for t in tokens:
-            if merged and t["gold"] and merged[-1]["gold"]:
-                merged[-1]["text"] += " " + t["text"]
-            else:
-                merged.append(t)
-        tokens = merged
     return tokens
 
 
@@ -592,7 +631,7 @@ def run(cmd):
 
 def scene_frames(k, text, kind="body"):
     if kind == "outro":
-        d = OUTRO_DURATION
+        d = min(OUTRO_MAX_DURATION, max(OUTRO_MIN_DURATION, len(text.split()) * WORD_SEC + BASE_SEC))
     elif k == 0:
         d = HOOK_DURATION
     else:
@@ -600,15 +639,16 @@ def scene_frames(k, text, kind="body"):
     return int(round(d * FPS))
 
 
-def ken_burns(motion, n):
+def ken_burns(motion, n, per_frame=False):
     (z0, x0, y0), (z1, x1, y1) = motion
     den = max(1, n - 1)                       # آخر إطار = نقطة النهاية بالضبط
     p = f"on/{den}"
     z = f"{z0:.4f}+({z1:.4f}-{z0:.4f})*{p}"
     fx = f"({x0:.4f}+({x1:.4f}-{x0:.4f})*{p})"
     fy = f"({y0:.4f}+({y1:.4f}-{y0:.4f})*{p})"
+    d = 1 if per_frame else n                 # مقطع فيديو: إطار واحد لكل إطار داخل
     return (f"zoompan=z='{z}':x='(iw-iw/zoom)*{fx}':y='(ih-ih/zoom)*{fy}'"
-            f":d={n}:s={W}x{H}:fps={FPS}")
+            f":d={d}:s={W}x{H}:fps={FPS}")
 
 
 def pick_motions(count, rng):
@@ -629,21 +669,30 @@ def pick_transitions(count, rng):
     return out
 
 
-def render_scene(motion, bg_path, txt_path, frames, out_path, loop_frame=None, nominal=None):
-    """loop_frame: أول إطار من الفيديو؛ يُذاب فيه آخر مشهد ليتطابق الإطار الأخير مع الأول."""
-    d = frames / FPS                              # الطول الفعلي (قد يتضمن ذيلاً للذوبان)
+def render_scene(motion, src, txt_path, frames, out_path, loop_frame=None, nominal=None):
+    """src: {"kind": "image", "path"} أو {"kind": "video", "path", "start"}.
+    loop_frame: أول إطار من الفيديو؛ يُذاب فيه آخر مشهد ليتطابق الإطار الأخير مع الأول."""
+    d = frames / FPS                              # الطول الفعلي (قد يتضمن ذيلاً للانتقال)
     d_nom = (nominal or frames) / FPS             # المدة الأصلية للمشهد
     fo = LOOP_BLEND if loop_frame else FADE_OUT
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
+    if src["kind"] == "video":
+        need = d * CLIP_SPEED + 0.4               # ثوانٍ من المقطع الأصلي (قبل التسريع)
+        cmd += ["-ss", f"{src['start']:.3f}", "-t", f"{need:.3f}", "-i", src["path"]]
+        bg = (f"[0:v]setpts=(PTS-STARTPTS)/{CLIP_SPEED},fps={FPS},"
+              # قصّ 9:16 من منتصف الفيديو الأفقي (أو العمودي) ثم تكبير لدقة العمل
+              "crop=w='if(gt(iw/ih,9/16),ih*9/16,iw)':h='if(gt(iw/ih,9/16),ih,iw*16/9)',"
+              f"scale={VBG_W}:{VBG_H}:flags=bicubic,setsar=1,"
+              f"{ken_burns(motion, frames, per_frame=True)},")
+    else:
+        cmd += ["-i", src["path"]]
+        bg = f"[0:v]{ken_burns(motion, frames)},"
     fg = (
-        f"[0:v]{ken_burns(motion, frames)},"
-        f"eq=contrast=1.08:saturation=1.12:gamma=0.98,"
-        f"vignette=angle=PI/4,format=yuv420p[bg];"
+        f"{bg}{GRADE},vignette=angle=PI/4,format=yuv420p[bg];"
         f"[1:v]format=rgba,fade=t=in:st=0:d={FADE_IN}:alpha=1,"
         f"fade=t=out:st={d_nom - fo:.3f}:d={fo}:alpha=1[tx];"
     )
-    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-           "-i", bg_path,
-           "-loop", "1", "-framerate", FPS, "-t", f"{d:.3f}", "-i", txt_path]
+    cmd += ["-loop", "1", "-framerate", FPS, "-t", f"{d:.3f}", "-i", txt_path]
     if loop_frame:
         cmd += ["-loop", "1", "-framerate", FPS, "-t", f"{d:.3f}", "-i", loop_frame]
         st = max(0.0, d - LOOP_BLEND - 1 / FPS)
@@ -1048,23 +1097,15 @@ def main():
     idx = read_progress()
     log(f"▶ الصف الحالي (idx) = {idx}  → الفيديو رقم {idx + 1}")
 
-    df_scripts = load_table("scripts")
-    df_prompts = load_table("prompts")
-    df_caps = load_table("captions")
-
-    if idx >= len(df_scripts):
-        log(f"✅ انتهت كل الفيديوهات ({len(df_scripts)} صف). أضف صفوفاً جديدة أو صفّر progress.txt.")
+    df = load_table("master")
+    if idx >= len(df):
+        log(f"✅ انتهت كل الفيديوهات ({len(df)} صف). أضف صفوفاً جديدة أو صفّر progress.txt.")
         return
-    if idx >= len(df_prompts):
-        fail(f"جدول prompts لا يحتوي الصف {idx + 1}.")
-
-    scenes = get_scenes(df_scripts, df_prompts, idx)
-    caption = ""
-    if idx < len(df_caps):
-        caption = clean(df_caps.iloc[idx][find_caption_col(df_caps)])
+    row = get_row(df, idx)
+    scenes, caption, video_id = row["scenes"], row["caption"], row["video_id"]
     if not caption:
-        log("⚠️ لا يوجد وصف لهذا الفيديو في captions — سيُرسل وصف فارغ.")
-    log(f"   عدد المشاهد: {len(scenes)}")
+        log("⚠️ عمود «الوصف» فارغ لهذا الفيديو — سيُرسل وصف فارغ.")
+    log(f"   رقم الفيديو: {video_id} | المشاهد: {len(scenes) - 1} + ختام")
 
     # فحوص مبكرة كي لا يضيع وقت التوليد إن كان الإعداد ناقصاً
     link_mode = DELIVERY_MODE == "link"
@@ -1076,6 +1117,10 @@ def main():
             ensure_public_repo(gh_repo, gh_headers)
     if not MOCK_IMAGES and not (os.getenv("CF_ACCOUNT_ID", "").strip() and os.getenv("CF_API_TOKEN", "").strip()):
         fail("المتغيران CF_ACCOUNT_ID و CF_API_TOKEN مطلوبان.")
+    if not (os.getenv("PEXELS_API_KEY", "").strip() or os.getenv("PIXABAY_API_KEY", "").strip()):
+        if not MOCK_IMAGES:
+            fail("يلزم PEXELS_API_KEY أو PIXABAY_API_KEY (أو كلاهما) لجلب مقاطع الفيديو.")
+        log("⚠️ لا توجد مفاتيح Pexels/Pixabay — سيُستعاض عن المقاطع بصور وهمية (وضع التجربة).")
 
     music_files = pick_files(MUSIC_DIR, {".mp3"})
     if not music_files:
@@ -1093,23 +1138,21 @@ def main():
     shutil.rmtree(OUT_DIR, ignore_errors=True)
     WORK_DIR.mkdir(parents=True, exist_ok=True)
 
-    # 1) الصور
-    log("\n🖼️  توليد الصور...")
-    bg_paths, raw_first = [], None
-    for k, sc in enumerate(scenes):
-        raw_path = WORK_DIR / f"raw_{k}.img"
-        if MOCK_IMAGES:
-            mock_image(sc["n"], raw_path)
-        else:
-            log(f"   مشهد {sc['n']}...")
-            generate_image(sc["prompt"], raw_path)
-        img = Image.open(raw_path).convert("RGB")
-        if k == 0:
-            raw_first = img.copy()
-        bg = cover_fit(img, BG_W, BG_H).filter(ImageFilter.UnsharpMask(radius=2, percent=50, threshold=3))
-        bg_path = WORK_DIR / f"bg_{k}.jpg"
-        bg.save(bg_path, "JPEG", quality=95)
-        bg_paths.append(bg_path)
+    # توقيت المشاهد وحركاتها وانتقالاتها (عشوائية) تُحدَّد أولاً لأن طول المقطع المطلوب يعتمد عليها
+    rng = random.Random(RANDOM_SEED) if RANDOM_SEED else random.Random()
+    motion_names = pick_motions(len(scenes), rng)
+    trans = pick_transitions(len(scenes) - 1, rng)
+    nominal = [scene_frames(k, sc["text"], sc["kind"]) for k, sc in enumerate(scenes)]
+    extra = [int(round(trans[k][1] * FPS)) if k < len(scenes) - 1 else 0 for k in range(len(scenes))]
+    log("   حركات المشاهد: " + " ، ".join(motion_names))
+    log("   الانتقالات: " + " ، ".join(t[0] for t in trans))
+
+    # 1) المشهد الأول: صورة ذكاء اصطناعي (خلفية المشهد + الغلاف)
+    log("\n🖼️  توليد صورة المشهد الأول...")
+    raw_path = WORK_DIR / "raw_0.img"
+    ai_image(scenes[0]["prompt"], 1, raw_path)
+    raw_first = Image.open(raw_path).convert("RGB")
+    sources = [{"kind": "image", "path": prepare_bg(raw_first, WORK_DIR / "bg_0.jpg")}]
 
     # الغلاف: المشهد الأول نظيف تماماً
     cover_path = WORK_DIR / "cover.jpg"
@@ -1117,41 +1160,44 @@ def main():
     cover_embed = WORK_DIR / "cover_embed.jpg"          # نسخة أخف للدمج داخل الفيديو
     cover_fit(raw_first, EMBED_COVER_W, EMBED_COVER_H).save(cover_embed, "JPEG", quality=82, optimize=True)
 
-    # 2) طبقات النص + 3) مقاطع المشاهد (+ المشهد الختامي بنفس صورة المشهد الأول)
-    log("\n🎬 بناء المشاهد...")
-    rng = random.Random(RANDOM_SEED) if RANDOM_SEED else random.Random()
-    motion_names = pick_motions(len(scenes), rng)
-    plan = []
-    for k, sc in enumerate(scenes):
-        plan.append({"n": sc["n"], "text": sc["text"], "kind": "hook" if k == 0 else "body",
-                     "bg": bg_paths[k], "motion": MOTIONS[motion_names[k]]})
-    # الختام: نفس صورة المشهد الأول وحركته معكوسة، فينتهي عند أول إطار تماماً → حلقة سلسة
-    start0, end0 = plan[0]["motion"]
-    plan.append({"n": "ختام", "text": OUTRO_TEXT, "kind": "outro",
-                 "bg": bg_paths[0], "motion": (end0, start0)})
-    trans = pick_transitions(len(plan) - 1, rng)
-    log("   حركات المشاهد: " + " ، ".join(motion_names) + " ، (ختام: عكس الأول)")
-    log("   الانتقالات: " + " ، ".join(t[0] for t in trans))
+    # 2) بقية المشاهد والختام: مقاطع من Pexels/Pixabay
+    log("\n🎞️  جلب مقاطع الفيديو (Pexels / Pixabay)...")
+    finder = stock.StockFinder(log, read_used(), rng, WORK_DIR,
+                               stock.load_generic_keywords(TABLES_DIR / "generic_keywords.txt"))
+    for k in range(1, len(scenes)):
+        sc = scenes[k]
+        need = (nominal[k] + extra[k]) / FPS * CLIP_SPEED + CLIP_MARGIN   # ثوانٍ من المقطع الأصلي
+        clip = finder.find_clip(sc["keywords"], need, label=f"مشهد {sc['n']}") if finder.enabled() else None
+        if clip:
+            sources.append({"kind": "video", "path": clip["path"], "start": clip["start"]})
+            continue
+        log(f"   ⚠️ لا يوجد مقطع مناسب لمشهد {sc['n']} — صورة ذكاء اصطناعي بديلة")
+        kw = stock.parse_keywords(sc.get("keywords"))
+        fallback_prompt = (kw[0] if kw else "dark mysterious atmosphere") + ", dark moody cinematic"
+        raw = WORK_DIR / f"raw_{k}.img"
+        ai_image(fallback_prompt, k + 1, raw)
+        sources.append({"kind": "image",
+                        "path": prepare_bg(Image.open(raw).convert("RGB"), WORK_DIR / f"bg_{k}.jpg")})
 
+    # 3) طبقات النص + مقاطع المشاهد
+    log("\n🎬 بناء المشاهد...")
     clips, frames_list = [], []
     first_frame = None
-    for k, sc in enumerate(plan):
-        frames = scene_frames(k, sc["text"], sc["kind"])
+    for k, sc in enumerate(scenes):
+        frames = nominal[k]
         frames_list.append(frames)
         txt_path = WORK_DIR / f"text_{k}.png"
         build_text_layer(sc["text"], sc["kind"], txt_path)
         clip = WORK_DIR / f"scene_{k}.mp4"
-        loop_frame = first_frame if k == len(plan) - 1 else None   # الختام يذوب في أول إطار
-        extra = (int(round(trans[k][1] * FPS))                     # ذيل للانتقال إلى المشهد التالي
-                 if k < len(plan) - 1 else 0)
-        render_scene(sc["motion"], sc["bg"], txt_path, frames + extra, clip, loop_frame,
-                     nominal=frames)
+        loop_frame = first_frame if k == len(scenes) - 1 else None   # الختام يذوب في أول إطار
+        render_scene(MOTIONS[motion_names[k]], sources[k], txt_path, frames + extra[k], clip,
+                     loop_frame, nominal=frames)
         if k == 0:
             first_frame = WORK_DIR / "first_frame.png"
             run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
                  "-i", clip, "-frames:v", 1, first_frame])
         clips.append(clip)
-        log(f"   مشهد {sc['n']}: {frames / FPS:.2f}ث")
+        log(f"   مشهد {sc['n']}: {frames / FPS:.2f}ث ({'فيديو' if sources[k]['kind'] == 'video' else 'صورة'})")
 
     total = sum(frames_list) / FPS
     boundaries, acc = [], 0
@@ -1175,7 +1221,6 @@ def main():
     else:
         fit_to_payload(master, total, cover_embed, fitted, MAKE_MAX_MB,
                        2 if SEND_COVER else 1, PAYLOAD_OVERHEAD, PAYLOAD_SAFETY)
-    video_id = idx + 1
     final_video = OUT_DIR / f"reel_{video_id}.mp4"
     attach_cover(fitted, cover_embed, final_video)
     final_cover = OUT_DIR / f"cover_{video_id}.jpg"
@@ -1186,6 +1231,10 @@ def main():
     if NO_UPLOAD:
         log("\n⏭️  NO_UPLOAD مفعّل: لا رفع ولا إرسال ولا تحديث للتقدم.")
         return
+
+    if APPEND_CREDITS and finder.credits:
+        names = sorted({f"{a} ({p.capitalize()})" if a else p.capitalize() for p, a, _ in finder.credits})
+        caption = (caption + "\n\n🎥 Footage: " + ", ".join(names)).strip()
 
     if link_mode:
         log("\n☁️  رفع الفيديو إلى GitHub Releases...")
@@ -1198,12 +1247,14 @@ def main():
             delete_release(pub["repo"], pub["headers"], pub["rel_id"], pub["tag"])
             raise
         write_progress(idx + 1)
+        append_used(finder.used_now)
         log("\n🧹 حذف الفيديوهات المنتهية من GitHub...")
         cleanup_old_releases(pub["repo"], pub["headers"], grace_hours=RUN_CLEANUP_GRACE_HOURS)
     else:
         log("\n🚀 الإرسال إلى Make.com...")
         send_to_make(final_video, final_cover, caption, video_id)
         write_progress(idx + 1)
+        append_used(finder.used_now)
 
     log(f"\n✅ تم. progress.txt = {idx + 1}")
 
