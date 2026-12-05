@@ -44,6 +44,9 @@ jobs:
         env:
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          # مفتاح واحد على الأقل لجلب مقاطع الفيديو (الأفضل الاثنان)
+          PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
+          PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
           MAKE_WEBHOOK_URL: ${{ secrets.MAKE_WEBHOOK_URL }}
           # رفع الفيديو إلى GitHub Releases (يُحذف بعد 24 ساعة) وإرسال رابطه إلى Make
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -58,7 +61,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add progress.txt
+          git add progress.txt used_clips.txt
           if git diff --cached --quiet; then
             echo "progress.txt لم يتغير"
           else
