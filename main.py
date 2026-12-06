@@ -119,16 +119,50 @@ HOOK_FONT_SIZE = 104
 BODY_FONT_SIZE = 80
 MIN_FONT_SIZE = 48
 LINE_SPACING = 1.5
-MAX_TEXT_W = 880
+MAX_TEXT_W = 780                    # عرض النص (هوامش جانبية 150 بكسل لكل جهة)
 MAX_BLOCK_H = 820
 TEXT_CENTER_Y = 0.50                # مركز كتلة النص (نسبة من الارتفاع)
 # المشاهد 2+: الكلمات التي قبل النقطتين (:) تُلوَّن بالأصفر والباقي أبيض
-YELLOW = (255, 225, 40)             # أصفر ساطع لعبارة المتابعة فوق الأحمر
+PANEL_MARGIN = 120                  # هامش جانبي لبطاقة الختام
+
+# تمييز كلمة عشوائية في كل مشهد (2 فما فوق): لون واحد لكل فيديو يتغير من فيديو لآخر
+# (الاسم، اللون). يُختار بحسب رقم الفيديو فلا يتكرر اللون في فيديوهين متتاليين.
+HIGHLIGHT_MODE = "random"           # random = كلمة عشوائية | colon = الكلمات التي قبل النقطتين (:)
+HIGHLIGHTS = [
+    ("yellow", (255, 225, 40)), ("red", (255, 70, 70)), ("cyan", (70, 225, 255)),
+    ("lime", (150, 255, 90)), ("orange", (255, 160, 50)), ("pink", (255, 100, 200)),
+    ("violet", (190, 130, 255)), ("sky", (110, 180, 255)),
+]
+# بطاقة الختام: لون جديد لكل فيديو. clash = ألوان تمييز لا تُقرأ فوق هذه البطاقة
+CARDS = [
+    {"name": "red", "top": (240, 32, 42), "bottom": (145, 6, 14), "border": (255, 140, 140),
+     "glow": (255, 25, 40), "clash": {"red", "orange", "pink"}},
+    {"name": "blue", "top": (52, 120, 255), "bottom": (12, 50, 170), "border": (150, 195, 255),
+     "glow": (40, 110, 255), "clash": {"sky", "cyan"}},
+    {"name": "purple", "top": (160, 70, 240), "bottom": (75, 22, 150), "border": (205, 160, 255),
+     "glow": (150, 60, 235), "clash": {"violet", "pink"}},
+    {"name": "emerald", "top": (34, 190, 112), "bottom": (8, 98, 58), "border": (150, 235, 190),
+     "glow": (30, 200, 120), "clash": {"lime"}},
+    {"name": "orange", "top": (255, 140, 35), "bottom": (175, 62, 6), "border": (255, 205, 150),
+     "glow": (255, 130, 30), "clash": {"orange", "yellow", "red"}},
+    {"name": "magenta", "top": (240, 55, 155), "bottom": (140, 10, 82), "border": (255, 160, 210),
+     "glow": (240, 50, 150), "clash": {"pink", "red", "violet"}},
+    {"name": "teal", "top": (25, 190, 210), "bottom": (6, 95, 115), "border": (150, 235, 245),
+     "glow": (20, 190, 215), "clash": {"cyan", "sky", "lime"}},
+]
+
+# --- حركات النص (دخول وخروج) تُختار عشوائياً لكل مشهد ---
+TEXT_FX = ["rise", "fall", "slide_left", "slide_right", "zoom"]
+TEXT_IN_DUR = 0.45                  # مدة حركة الدخول (ثانية)
+TEXT_FADE_IN = 0.30
+FX_SLIDE_IN, FX_SLIDE_OUT = 80, 50  # إزاحة رأسية بالبكسل (دخول/خروج)
+FX_SIDE_IN, FX_SIDE_OUT = 140, 80   # إزاحة أفقية بالبكسل
+FX_ZOOM_IN, FX_ZOOM_OUT = 0.14, 0.06   # تغيّر الحجم عند الدخول/الخروج
 # نص الختام الاحتياطي إن كان عمود «الختام» فارغاً (الإيموجي لا يُرسم داخل الفيديو؛ ضعه في الوصف)
 OUTRO_FALLBACK_TEXT = "تابع الصفحة لمزيد من أسرار علم النفس"
 OUTRO_FONT_SIZE = 66
-OUTRO_TEXT_W = 900
-OUTRO_PAD_X = 64
+OUTRO_TEXT_W = 720
+OUTRO_PAD_X = 60
 OUTRO_PAD_Y = 62
 OUTRO_RADIUS = 52
 STROKE = 3
@@ -160,13 +194,9 @@ DUST_BLEND_MODE = os.getenv("DUST_BLEND_MODE", "screen").strip() or "screen"
 MUSIC_VOLUME = 0.32
 MUSIC_FADE_IN = 0.2                 # تلاشٍ قصير جداً عند البداية والنهاية كي لا يُسمع قطع عند التكرار
 MUSIC_FADE_OUT = 0.6
-SFX_VOLUME = 0.03                   # 3% من مستوى المؤثر الأصلي (الـ Ducking لا يتأثر بهذا الرقم)
+SFX_VOLUME = 0.015                  # 1.5% من مستوى المؤثر الأصلي؛ والموسيقى تبقى ثابتة (لا خفض عند المؤثر)
 SFX_MAX_LEN = 2.0                   # أقصى طول لمقطع المؤثر (ثانية)
 SFX_OFFSET_MS = 0                   # إزاحة المؤثر عن لحظة الانتقال (بالميلي ثانية)
-DUCK_THRESHOLD = 0.03
-DUCK_RATIO = 6
-DUCK_ATTACK_MS = 20
-DUCK_RELEASE_MS = 600
 
 # --- الإرسال ---
 MAKE_MAX_MB = float(os.getenv("MAKE_MAX_PAYLOAD_MB", "5"))
@@ -437,29 +467,40 @@ def strip_emoji(text):
     return "\n".join(re.sub(r"[ \t\r]+", " ", ln).strip() for ln in text.split("\n")).strip()
 
 
-def make_tokens(text, kind):
-    """يقسّم النص إلى وحدات مع تحديد الكلمات الصفراء حسب نوع المشهد."""
-    if kind in ("body", "outro"):
+def pick_highlight_words(words, rng):
+    """يختار موضع كلمة عشوائية للتمييز، متجنباً الكلمات القصيرة جداً (في، من، هل...)."""
+    good = [i for i, w in enumerate(words) if len(w.strip(PUNCT)) >= 3]
+    pool = good or list(range(len(words)))
+    return rng.choice(pool) if pool else None
+
+
+def make_tokens(text, kind, hl_color=None, hl_index=None):
+    """يقسّم النص إلى وحدات ملوّنة: hook كله ذهبي؛ وفي body/outro تُميَّز كلمة واحدة
+    (hl_index) أو الكلمات التي قبل النقطتين (HIGHLIGHT_MODE=colon) بلون hl_color."""
+    if kind == "hook":
+        words = text.split()
+        colors = [GOLD] * len(words)
+    elif HIGHLIGHT_MODE == "colon":
         m = re.search(r"[:：]", text)
         if m:
             before = text[:m.end()].split()
             words = before + text[m.end():].split()
-            flags = [i < len(before) for i in range(len(words))]
+            colors = [hl_color if i < len(before) else None for i in range(len(words))]
         else:
-            log(f"   ⚠️ لا توجد نقطتان (:) في النص «{text[:30]}…» — لن تُلوَّن أي كلمة بالأصفر")
+            log(f"   ⚠️ لا توجد نقطتان (:) في النص «{text[:30]}…» — لن تُلوَّن أي كلمة")
             words = text.split()
-            flags = [False] * len(words)
-    else:                                     # hook
+            colors = [None] * len(words)
+    else:
         words = text.split()
-        flags = [True] * len(words)
+        colors = [hl_color if i == hl_index else None for i in range(len(words))]
 
     tokens = []
-    for w, gold in zip(words, flags):
+    for w, color in zip(words, colors):
         if (tokens and not has_arabic(w) and not has_arabic(tokens[-1]["text"])
-                and tokens[-1]["gold"] == gold):
+                and tokens[-1]["color"] == color):
             tokens[-1]["text"] += " " + w      # دمج الكلمات اللاتينية المتتالية في وحدة واحدة
         else:
-            tokens.append({"text": w, "gold": gold})
+            tokens.append({"text": w, "color": color})
     return tokens
 
 
@@ -483,14 +524,15 @@ def smoothstep(t):
     return t * t * (3 - 2 * t)
 
 
-def make_red_panel(w, h):
-    """لوحة حمراء لامعة (تدرج + لمعة زجاجية في النصف العلوي + حد فاتح)."""
+def make_card_panel(w, h, card):
+    """لوحة لامعة بلون البطاقة (تدرج + لمعة زجاجية في النصف العلوي + حد فاتح)."""
+    top, bottom = card["top"], card["bottom"]
     panel = Image.new("RGBA", (w, h))
     d = ImageDraw.Draw(panel)
     for yy in range(h):
         t = yy / max(1, h - 1)
         d.line([(0, yy), (w, yy)],
-               fill=(int(240 - 95 * t), int(32 - 26 * t), int(42 - 28 * t), 255))
+               fill=tuple(int(top[i] * (1 - t) + bottom[i] * t) for i in range(3)) + (255,))
     gloss = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     gd = ImageDraw.Draw(gloss)
     gh = int(h * 0.50)
@@ -503,26 +545,85 @@ def make_red_panel(w, h):
     gloss.putalpha(ImageChops.multiply(gloss.getchannel("A"), inset))
     panel = Image.alpha_composite(panel, gloss)
     ImageDraw.Draw(panel).rounded_rectangle((1, 1, w - 2, h - 2), radius=OUTRO_RADIUS,
-                                            outline=(255, 140, 140, 235), width=4)
+                                            outline=card["border"] + (235,), width=4)
     mask = Image.new("L", (w, h), 0)
     ImageDraw.Draw(mask).rounded_rectangle((0, 0, w - 1, h - 1), radius=OUTRO_RADIUS, fill=255)
     panel.putalpha(mask)
     return panel
 
 
-def build_text_layer(text, kind, out_path):
-    """kind: hook (المشهد الأول) | body (2+) | outro (الختام)."""
+def video_style(video_id):
+    """لون التمييز ولون بطاقة الختام لهذا الفيديو؛ يتغيران في كل فيديو ولا يتكرران في متتاليين."""
+    hl_name, hl_rgb = HIGHLIGHTS[video_id % len(HIGHLIGHTS)]
+    card = CARDS[(video_id * 3 + 1) % len(CARDS)]
+    return {"hl_name": hl_name, "hl": hl_rgb, "card": card}
+
+
+def outro_highlight(style):
+    """لون التمييز داخل بطاقة الختام: لون الفيديو، أو بديل مقروء إن تقارب مع لون البطاقة."""
+    if style["hl_name"] not in style["card"]["clash"]:
+        return style["hl"]
+    for name, rgb in HIGHLIGHTS:
+        if name in ("yellow", "cyan") and name not in style["card"]["clash"]:
+            return rgb
+    return WHITE
+
+
+def pick_text_fx(count, rng):
+    """حركة نص عشوائية لكل مشهد دون تكرار الحركة نفسها في مشهدين متتاليين."""
+    out = []
+    for _ in range(count):
+        out.append(rng.choice([f for f in TEXT_FX if not out or f != out[-1]]))
+    return out
+
+
+def text_fx(effect, d_nom, fo):
+    """يرجع (فلتر تكبير اختياري، تعبير x، تعبير y) لحركة النص داخل overlay.
+    الدخول يتباطأ تدريجياً (ease-out) والخروج يتسارع."""
+    tout = max(0.0, d_nom - fo)
+    ein = f"pow(1-min(t/{TEXT_IN_DUR},1),3)"                  # 1 ← 0 عند الدخول
+    xout = f"pow(min(max((t-{tout:.3f})/{fo},0),1),2)"        # 0 ← 1 عند الخروج
+    scale, ox, oy = "", "0", "0"
+    if effect == "rise":
+        oy = f"{FX_SLIDE_IN}*{ein}-{FX_SLIDE_OUT}*{xout}"
+    elif effect == "fall":
+        oy = f"-{FX_SLIDE_IN}*{ein}+{FX_SLIDE_OUT}*{xout}"
+    elif effect == "slide_left":
+        ox = f"{FX_SIDE_IN}*{ein}-{FX_SIDE_OUT}*{xout}"
+    elif effect == "slide_right":
+        ox = f"-{FX_SIDE_IN}*{ein}+{FX_SIDE_OUT}*{xout}"
+    elif effect == "zoom":
+        sc = f"(1-{FX_ZOOM_IN}*{ein}+{FX_ZOOM_OUT}*{xout})"
+        scale = f"scale=w='iw*{sc}':h='ih*{sc}':eval=frame,"
+        ox, oy = "(W-w)/2", "(H-h)/2"
+    return scale, ox, oy
+
+
+def build_text_layer(text, kind, bg_path, fg_path, rng, style):
+    """يبني طبقتين شفافتين مستقلتين: خلفية ثابتة (تدرج أسود أو بطاقة الختام) إلى bg_path،
+    والنص نفسه (مع ظله وشريط العنوان) إلى fg_path ليتحرك ويظهر ويختفي بحركة مستقلة.
+    kind: hook (المشهد الأول) | body (2+) | outro (الختام)."""
     text = strip_emoji(text)
     size = {"hook": HOOK_FONT_SIZE, "outro": OUTRO_FONT_SIZE}.get(kind, BODY_FONT_SIZE)
     max_w = OUTRO_TEXT_W if kind == "outro" else MAX_TEXT_W
-    base_color = YELLOW if kind == "outro" else GOLD
+    hl_color = outro_highlight(style) if kind == "outro" else style["hl"]
+    paragraphs = text.split("\n") if kind == "outro" else [text]
+
+    # موضع الكلمة المميّزة (عشوائي لكن ثابت عبر محاولات تصغير الخط)
+    hl_pos = None
+    if kind != "hook" and HIGHLIGHT_MODE != "colon":
+        flat = [(pi, wi) for pi, para in enumerate(paragraphs) for wi, _ in enumerate(para.split())]
+        words_flat = [w for para in paragraphs for w in para.split()]
+        if flat:
+            hl_pos = flat[pick_highlight_words(words_flat, rng)]
+
     while True:
         font = load_font(size)
         space = max(font.getlength(" "), size * 0.25)
-        paragraphs = text.split("\n") if kind == "outro" else [text]
         lines = []
-        for para in paragraphs:
-            toks = make_tokens(para, kind)
+        for pi, para in enumerate(paragraphs):
+            idx = hl_pos[1] if hl_pos and hl_pos[0] == pi else None
+            toks = make_tokens(para, kind, hl_color, idx)
             for t in toks:
                 t["disp"] = shape(t["text"])
                 t["w"] = font.getlength(t["disp"])
@@ -538,24 +639,23 @@ def build_text_layer(text, kind, out_path):
     full_h = block_h + bar_extra
     top = int(H * TEXT_CENTER_Y - full_h / 2)
 
+    # ---- طبقة الخلفية (ثابتة) ----
     layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-
     if kind == "outro":
-        # توهج أحمر + لوحة حمراء لامعة خلف النص
-        panel_w = int(min(W - 60, max(560, widest + 2 * OUTRO_PAD_X)))
+        card = style["card"]
+        panel_w = int(min(W - 2 * PANEL_MARGIN, max(520, widest + 2 * OUTRO_PAD_X)))
         panel_h = int(block_h + 2 * OUTRO_PAD_Y - size * 0.3)
         px0, py0 = (W - panel_w) // 2, top - OUTRO_PAD_Y + int(size * 0.05)
         glow_src = Image.new("RGBA", (W, H), (0, 0, 0, 0))
         ImageDraw.Draw(glow_src).rounded_rectangle(
-            (px0, py0, px0 + panel_w, py0 + panel_h), radius=OUTRO_RADIUS, fill=(255, 25, 40, 255))
+            (px0, py0, px0 + panel_w, py0 + panel_h), radius=OUTRO_RADIUS, fill=card["glow"] + (255,))
         glow = glow_src.filter(ImageFilter.GaussianBlur(34))
         layer = Image.alpha_composite(layer, glow)
         layer = Image.alpha_composite(layer, glow)
         panel_full = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        panel_full.paste(make_red_panel(panel_w, panel_h), (px0, py0))
+        panel_full.paste(make_card_panel(panel_w, panel_h, card), (px0, py0))
         layer = Image.alpha_composite(layer, panel_full)
     else:
-        # تدرج أسود خلف النص
         y0, y1 = max(0, top - GRAD_PAD), min(H - 1, top + full_h + GRAD_PAD)
         ramp = max(1.0, min(GRAD_RAMP, (y1 - y0) / 2))
         col = [0] * H
@@ -568,7 +668,9 @@ def build_text_layer(text, kind, out_path):
         grad = Image.new("RGBA", (W, H), (0, 0, 0, 0))
         grad.putalpha(ga)
         layer = Image.alpha_composite(layer, grad)
+    layer.save(bg_path, "PNG")
 
+    # ---- طبقة النص (متحركة) ----
     shadow_mask = Image.new("L", (W, H), 0)
     sd = ImageDraw.Draw(shadow_mask)
     text_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
@@ -580,7 +682,7 @@ def build_text_layer(text, kind, out_path):
         x = (W + lw) / 2                      # الحافة اليمنى للسطر (RTL)
         for t in line:
             x -= t["w"]
-            color = base_color if t["gold"] else WHITE
+            color = t["color"] or WHITE
             sd.text((x + SHADOW_DX, y + SHADOW_DY), t["disp"], font=font, fill=255)
             td.text((x, y), t["disp"], font=font, fill=color + (255,),
                     stroke_width=STROKE, stroke_fill=(0, 0, 0, 255))
@@ -591,7 +693,7 @@ def build_text_layer(text, kind, out_path):
     shadow_mask = shadow_mask.point(lambda v: int(v * 0.9))
     shadow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     shadow.putalpha(shadow_mask)
-    layer = Image.alpha_composite(layer, shadow)
+    fg = shadow
 
     if kind == "hook":
         bar_w = int(max(320, min(620, widest * 0.6)))
@@ -602,16 +704,16 @@ def build_text_layer(text, kind, out_path):
         ImageDraw.Draw(glow_src).rounded_rectangle(
             (bx0, by0, bx1, by1), radius=BAR_HEIGHT // 2, fill=BAR_COLOR + (255,))
         glow = glow_src.filter(ImageFilter.GaussianBlur(BAR_GLOW_BLUR))
-        layer = Image.alpha_composite(layer, glow)
-        layer = Image.alpha_composite(layer, glow)          # مرتان لتقوية التوهج
-        layer = Image.alpha_composite(layer, glow_src)
+        fg = Image.alpha_composite(fg, glow)
+        fg = Image.alpha_composite(fg, glow)              # مرتان لتقوية التوهج
+        fg = Image.alpha_composite(fg, glow_src)
         core = Image.new("RGBA", (W, H), (0, 0, 0, 0))
         ImageDraw.Draw(core).rounded_rectangle(
             (bx0 + 6, by0 + 3, bx1 - 6, by0 + 6), radius=2, fill=BAR_CORE + (200,))
-        layer = Image.alpha_composite(layer, core)
+        fg = Image.alpha_composite(fg, core)
 
-    layer = Image.alpha_composite(layer, text_layer)
-    layer.save(out_path, "PNG")
+    fg = Image.alpha_composite(fg, text_layer)
+    fg.save(fg_path, "PNG")
 
 
 # ----------------------------------------------------------------------------
@@ -669,7 +771,7 @@ def pick_transitions(count, rng):
     return out
 
 
-def render_scene(motion, src, txt_path, frames, out_path, loop_frame=None, nominal=None):
+def render_scene(motion, src, txt_bg, txt_fg, fx, frames, out_path, loop_frame=None, nominal=None):
     """src: {"kind": "image", "path"} أو {"kind": "video", "path", "start"}.
     loop_frame: أول إطار من الفيديو؛ يُذاب فيه آخر مشهد ليتطابق الإطار الأخير مع الأول."""
     d = frames / FPS                              # الطول الفعلي (قد يتضمن ذيلاً للانتقال)
@@ -687,22 +789,29 @@ def render_scene(motion, src, txt_path, frames, out_path, loop_frame=None, nomin
     else:
         cmd += ["-i", src["path"]]
         bg = f"[0:v]{ken_burns(motion, frames)},"
+    fx_scale, fx_x, fx_y = text_fx(fx, d_nom, fo)
     fg = (
         f"{bg}{GRADE},vignette=angle=PI/4,format=yuv420p[bg];"
+        # الخلفية الثابتة للنص: ظهور واختفاء بالتلاشي فقط
         f"[1:v]format=rgba,fade=t=in:st=0:d={FADE_IN}:alpha=1,"
-        f"fade=t=out:st={d_nom - fo:.3f}:d={fo}:alpha=1[tx];"
+        f"fade=t=out:st={d_nom - fo:.3f}:d={fo}:alpha=1[tbg];"
+        # النص: تلاشي + حركة دخول وخروج (صعود/سقوط/انزلاق/تكبير)
+        f"[2:v]format=rgba,fade=t=in:st=0:d={TEXT_FADE_IN}:alpha=1,"
+        f"fade=t=out:st={d_nom - fo:.3f}:d={fo}:alpha=1,{fx_scale}format=rgba[tfg];"
+        "[bg][tbg]overlay=0:0:shortest=1:format=auto[v1];"
+        f"[v1][tfg]overlay=x='{fx_x}':y='{fx_y}':shortest=1:format=auto[v0];"
     )
-    cmd += ["-loop", "1", "-framerate", FPS, "-t", f"{d:.3f}", "-i", txt_path]
+    cmd += ["-loop", "1", "-framerate", FPS, "-t", f"{d:.3f}", "-i", txt_bg,
+            "-loop", "1", "-framerate", FPS, "-t", f"{d:.3f}", "-i", txt_fg]
     if loop_frame:
         cmd += ["-loop", "1", "-framerate", FPS, "-t", f"{d:.3f}", "-i", loop_frame]
         st = max(0.0, d - LOOP_BLEND - 1 / FPS)
         fg += (
-            "[bg][tx]overlay=0:0:shortest=1:format=auto[v0];"
-            f"[2:v]format=rgba,fade=t=in:st={st:.3f}:d={LOOP_BLEND}:alpha=1[lp];"
+            f"[3:v]format=rgba,fade=t=in:st={st:.3f}:d={LOOP_BLEND}:alpha=1[lp];"
             "[v0][lp]overlay=0:0:shortest=1:format=auto,format=yuv420p[v]"
         )
     else:
-        fg += "[bg][tx]overlay=0:0:shortest=1:format=auto,format=yuv420p[v]"
+        fg += "[v0]format=yuv420p[v]"
     run(cmd + ["-filter_complex", fg,
                "-map", "[v]", "-frames:v", frames, "-r", FPS,
                "-c:v", "libx264", "-preset", "medium", "-crf", "16",
@@ -779,18 +888,15 @@ def compose_final(base, total, dust, music, sfx, boundaries, out_path):
         for j, t in enumerate(boundaries):
             ms = max(0, int(round(t * 1000)) + SFX_OFFSET_MS)
             aparts.append(f"[s{j}]adelay={ms}|{ms}[e{j}]")
-        # قاعدة صامتة بطول الفيديو كله: تضمن أن مسار المؤثرات (وبالتالي الـ Ducking)
-        # يغطي المدة بالكامل ولا ينتهي عند آخر مؤثر.
+        # قاعدة صامتة بطول الفيديو كله: تضمن أن مسار المؤثرات يغطي المدة بالكامل
+        # ولا ينتهي عند آخر مؤثر.
         aparts.append(f"anullsrc=r=44100:cl=stereo:d={total:.3f}[sil]")
         aparts.append("[sil]" + "".join(f"[e{j}]" for j in range(k)) +
                       f"amix=inputs={k + 1}:duration=longest:normalize=0,"
                       f"atrim=0:{total:.3f}[sfxfull]")
-        # الـ Ducking يعتمد على المؤثر بمستواه الأصلي، والمسموع منه فقط يُخفض إلى SFX_VOLUME
-        aparts.append("[sfxfull]asplit=2[sc][sfxraw]")
-        aparts.append(f"[sfxraw]volume={SFX_VOLUME}[sfxmix]")
-        aparts.append(f"[music][sc]sidechaincompress=threshold={DUCK_THRESHOLD}:ratio={DUCK_RATIO}:"
-                      f"attack={DUCK_ATTACK_MS}:release={DUCK_RELEASE_MS}:makeup=1[ducked]")
-        aparts.append("[ducked][sfxmix]amix=inputs=2:duration=first:normalize=0,"
+        # الموسيقى بمستوى ثابت (بلا خفض عند المؤثر) والمؤثر يُضاف فوقها بمستوى منخفض جداً
+        aparts.append(f"[sfxfull]volume={SFX_VOLUME}[sfxmix]")
+        aparts.append("[music][sfxmix]amix=inputs=2:duration=first:normalize=0,"
                       "alimiter=limit=0.95[aout]")
     else:
         aparts.append("[music]alimiter=limit=0.95[aout]")
@@ -1142,10 +1248,14 @@ def main():
     rng = random.Random(RANDOM_SEED) if RANDOM_SEED else random.Random()
     motion_names = pick_motions(len(scenes), rng)
     trans = pick_transitions(len(scenes) - 1, rng)
+    text_fxs = pick_text_fx(len(scenes), rng)
+    style = video_style(video_id)
     nominal = [scene_frames(k, sc["text"], sc["kind"]) for k, sc in enumerate(scenes)]
     extra = [int(round(trans[k][1] * FPS)) if k < len(scenes) - 1 else 0 for k in range(len(scenes))]
     log("   حركات المشاهد: " + " ، ".join(motion_names))
     log("   الانتقالات: " + " ، ".join(t[0] for t in trans))
+    log("   حركات النص: " + " ، ".join(text_fxs))
+    log(f"   لون التمييز: {style['hl_name']} | لون بطاقة الختام: {style['card']['name']}")
 
     # 1) المشهد الأول: صورة ذكاء اصطناعي (خلفية المشهد + الغلاف)
     log("\n🖼️  توليد صورة المشهد الأول...")
@@ -1186,12 +1296,13 @@ def main():
     for k, sc in enumerate(scenes):
         frames = nominal[k]
         frames_list.append(frames)
-        txt_path = WORK_DIR / f"text_{k}.png"
-        build_text_layer(sc["text"], sc["kind"], txt_path)
+        txt_bg = WORK_DIR / f"textbg_{k}.png"
+        txt_fg = WORK_DIR / f"textfg_{k}.png"
+        build_text_layer(sc["text"], sc["kind"], txt_bg, txt_fg, rng, style)
         clip = WORK_DIR / f"scene_{k}.mp4"
         loop_frame = first_frame if k == len(scenes) - 1 else None   # الختام يذوب في أول إطار
-        render_scene(MOTIONS[motion_names[k]], sources[k], txt_path, frames + extra[k], clip,
-                     loop_frame, nominal=frames)
+        render_scene(MOTIONS[motion_names[k]], sources[k], txt_bg, txt_fg, text_fxs[k],
+                     frames + extra[k], clip, loop_frame, nominal=frames)
         if k == 0:
             first_frame = WORK_DIR / "first_frame.png"
             run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
