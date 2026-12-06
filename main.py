@@ -42,6 +42,7 @@ import shutil
 import subprocess
 import sys
 import time
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -49,6 +50,7 @@ import arabic_reshaper
 import pandas as pd
 import requests
 import stock
+from fontTools.ttLib import TTFont
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 try:
@@ -68,7 +70,10 @@ OUT_DIR = ROOT / "output"
 WORK_DIR = OUT_DIR / "work"
 PROGRESS_FILE = ROOT / "progress.txt"
 
-FONT_PATH = ASSETS_DIR / "font.ttf"
+FONTS_DIR = ASSETS_DIR / "fonts"    # كل الخطوط هنا؛ يُختار لكل كلمة أول خط يغطي أحرفها (بترتيب اسم الملف)
+LEGACY_FONT = ASSETS_DIR / "font.ttf"   # (قديم) يُستعمل كآخر احتياط إن وُجد
+LAST_MUSIC_FILE = ROOT / "last_music.txt"   # آخر مقطوعة استُخدمت (كي لا تتكرر في فيديوهين متتاليين)
+AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac"}
 DUST_PATH = ASSETS_DIR / "dust.mp4"
 
 W, H, FPS = 1080, 1920, 30
@@ -77,8 +82,8 @@ MAX_SCENES = 6
 
 # --- التوقيت ---
 HOOK_DURATION = 4.0                 # المشهد الأول ثابت
-OUTRO_MIN_DURATION = 3.5            # المشهد الختامي: نفس معادلة الكلمات لكن بحدّين خاصّين
-OUTRO_MAX_DURATION = 5.0
+OUTRO_MIN_DURATION = 4.0            # المشهد الختامي: بين 4 و4.2 ثانية
+OUTRO_MAX_DURATION = 4.2
 WORD_SEC = 0.27
 BASE_SEC = 0.7
 MIN_SCENE = 2.4
@@ -115,10 +120,13 @@ MOTIONS = {
 # --- النص ---
 GOLD = (255, 205, 75)
 WHITE = (255, 255, 255)
-HOOK_FONT_SIZE = 104
-BODY_FONT_SIZE = 80
-MIN_FONT_SIZE = 48
+HOOK_FONT_SIZE = 92
+BODY_FONT_SIZE = 70
+MIN_FONT_SIZE = 40
 LINE_SPACING = 1.5
+# معامل حجم لكل خط (يُطابَق باسم الملف) كي تتساوى العربية مع اللاتينية بصرياً عند نفس الحجم
+FONT_SCALES = {"amiri": 1.12}
+BASELINE_FRAC = 1.05                # موضع خط الأساس داخل السطر (نسبة من حجم الخط)
 MAX_TEXT_W = 780                    # عرض النص (هوامش جانبية 150 بكسل لكل جهة)
 MAX_BLOCK_H = 820
 TEXT_CENTER_Y = 0.50                # مركز كتلة النص (نسبة من الارتفاع)
@@ -160,7 +168,7 @@ FX_SIDE_IN, FX_SIDE_OUT = 140, 80   # إزاحة أفقية بالبكسل
 FX_ZOOM_IN, FX_ZOOM_OUT = 0.14, 0.06   # تغيّر الحجم عند الدخول/الخروج
 # نص الختام الاحتياطي إن كان عمود «الختام» فارغاً (الإيموجي لا يُرسم داخل الفيديو؛ ضعه في الوصف)
 OUTRO_FALLBACK_TEXT = "تابع الصفحة لمزيد من أسرار علم النفس"
-OUTRO_FONT_SIZE = 66
+OUTRO_FONT_SIZE = 58
 OUTRO_TEXT_W = 720
 OUTRO_PAD_X = 60
 OUTRO_PAD_Y = 62
@@ -230,7 +238,6 @@ NO_UPLOAD = os.getenv("NO_UPLOAD", "").strip() in ("1", "true", "yes")
 
 EMPTY_MARKS = {"", "—", "–", "-", "--", "nan", "none", "null", "nat"}
 AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
-ARABIC_RE = re.compile(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]")
 
 
 def log(msg=""):
@@ -443,22 +450,96 @@ def cover_fit(img, tw, th):
 # ----------------------------------------------------------------------------
 # طبقة النص
 # ----------------------------------------------------------------------------
-def load_font(size):
-    # BASIC ضروري: التشكيل والاتجاه يتمّان عبر arabic_reshaper + python-bidi،
-    # ولو تُرك raqm لأعاد ترتيب الحروف مرة ثانية وانعكس النص.
-    return ImageFont.truetype(str(FONT_PATH), size, layout_engine=ImageFont.Layout.BASIC)
+class FontBook:
+    """يختار لكل كلمة أول خط (بترتيب اسم الملف في assets/fonts) يغطي كل أحرفها،
+    فيعمل المشروع مع أي لغة تضيف لها خطاً: لاتينية، سيريلية، عربية، يونانية، وغيرها."""
+
+    def __init__(self, paths):
+        self.fonts = []
+        for p in paths:
+            try:
+                cmap = TTFont(str(p), fontNumber=0, lazy=True).getBestCmap() or {}
+            except Exception as e:                       # ملف تالف أو ليس خطاً
+                log(f"   ⚠️ تعذّر قراءة الخط {Path(p).name}: {e}")
+                continue
+            self.fonts.append((Path(p), set(cmap)))
+        if not self.fonts:
+            fail("لا توجد خطوط صالحة داخل assets/fonts/.")
+        self._cache, self._warned = {}, set()
+
+    def path_for(self, text):
+        need = {ord(c) for c in text if not c.isspace() and unicodedata.category(c) not in ("Cc", "Cf")}
+        if not need:
+            return self.fonts[0][0]
+        best, best_missing = None, None
+        for path, cmap in self.fonts:
+            missing = need - cmap
+            if not missing:
+                return path
+            if best is None or len(missing) < len(best_missing):
+                best, best_missing = path, missing
+        key = frozenset(best_missing)
+        if key not in self._warned:
+            self._warned.add(key)
+            log("   ⚠️ أحرف غير موجودة في أي خط داخل assets/fonts: "
+                + "".join(chr(c) for c in sorted(best_missing)) + " — أضف خطاً يدعمها")
+        return best
+
+    def font(self, text, size):
+        path = self.path_for(text)
+        if (path, size) not in self._cache:
+            # BASIC ضروري: التشكيل والاتجاه يتمّان عبر arabic_reshaper + python-bidi،
+            # ولو تُرك raqm لأعاد ترتيب الحروف مرة ثانية وانعكس النص العربي.
+            scale = next((v for k, v in FONT_SCALES.items() if k in path.name.lower()), 1.0)
+            self._cache[(path, size)] = ImageFont.truetype(
+                str(path), max(8, round(size * scale)), layout_engine=ImageFont.Layout.BASIC)
+        return self._cache[(path, size)]
 
 
-def has_arabic(s):
-    return bool(ARABIC_RE.search(s))
+_FONTS = None
+
+
+def get_fonts():
+    global _FONTS
+    if _FONTS is None:
+        paths = []
+        if FONTS_DIR.exists():
+            paths = sorted(p for p in FONTS_DIR.iterdir() if p.suffix.lower() in (".ttf", ".otf", ".ttc"))
+        if LEGACY_FONT.exists():
+            paths.append(LEGACY_FONT)
+        if not paths:
+            fail("لا توجد خطوط داخل assets/fonts/ (ضع خطوط .ttf أو .otf هناك).")
+        _FONTS = FontBook(paths)
+        log("   الخطوط: " + " ، ".join(p.name for p, _ in _FONTS.fonts))
+    return _FONTS
+
+
+def is_rtl_char(ch):
+    return unicodedata.bidirectional(ch) in ("R", "AL")
+
+
+def has_rtl(s):
+    return any(is_rtl_char(c) for c in s)
+
+
+def paragraph_is_rtl(text):
+    """اتجاه الفقرة من أول حرف قوي: عربي/عبري ← من اليمين لليسار، وإلا من اليسار لليمين."""
+    for ch in text:
+        b = unicodedata.bidirectional(ch)
+        if b in ("R", "AL"):
+            return True
+        if b == "L":
+            return False
+    return False
 
 
 def shape(text):
-    return get_display(arabic_reshaper.reshape(text), base_dir="R")
+    """العربية تحتاج ربط الحروف وإعادة ترتيب بصري؛ غيرها يُرسم كما هو."""
+    return get_display(arabic_reshaper.reshape(text), base_dir="R") if has_rtl(text) else text
 
 
 EMOJI_RE = re.compile("[\U00010000-\U0010FFFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200d]")
-PUNCT = "،,.…!؟?:؛;\"'«»()"
+PUNCT = "،,.…!؟?:؛;\"'«»()¿¡“”‘’—–-"
 
 
 def strip_emoji(text):
@@ -467,14 +548,14 @@ def strip_emoji(text):
     return "\n".join(re.sub(r"[ \t\r]+", " ", ln).strip() for ln in text.split("\n")).strip()
 
 
-def pick_highlight_words(words, rng):
-    """يختار موضع كلمة عشوائية للتمييز، متجنباً الكلمات القصيرة جداً (في، من، هل...)."""
-    good = [i for i, w in enumerate(words) if len(w.strip(PUNCT)) >= 3]
+def pick_highlight_words(words, rng, min_len=3):
+    """يختار موضع كلمة عشوائية للتمييز، متجنباً الكلمات القصيرة جداً (في، من، une، les...)."""
+    good = [i for i, w in enumerate(words) if len(w.strip(PUNCT)) >= min_len]
     pool = good or list(range(len(words)))
     return rng.choice(pool) if pool else None
 
 
-def make_tokens(text, kind, hl_color=None, hl_index=None):
+def make_tokens(text, kind, hl_color=None, hl_index=None, rtl=True):
     """يقسّم النص إلى وحدات ملوّنة: hook كله ذهبي؛ وفي body/outro تُميَّز كلمة واحدة
     (hl_index) أو الكلمات التي قبل النقطتين (HIGHLIGHT_MODE=colon) بلون hl_color."""
     if kind == "hook":
@@ -496,9 +577,9 @@ def make_tokens(text, kind, hl_color=None, hl_index=None):
 
     tokens = []
     for w, color in zip(words, colors):
-        if (tokens and not has_arabic(w) and not has_arabic(tokens[-1]["text"])
+        if (rtl and tokens and not has_rtl(w) and not has_rtl(tokens[-1]["text"])
                 and tokens[-1]["color"] == color):
-            tokens[-1]["text"] += " " + w      # دمج الكلمات اللاتينية المتتالية في وحدة واحدة
+            tokens[-1]["text"] += " " + w      # داخل نص عربي: الكلمات اللاتينية المتتالية وحدة واحدة
         else:
             tokens.append({"text": w, "color": color})
     return tokens
@@ -608,6 +689,7 @@ def build_text_layer(text, kind, bg_path, fg_path, rng, style):
     max_w = OUTRO_TEXT_W if kind == "outro" else MAX_TEXT_W
     hl_color = outro_highlight(style) if kind == "outro" else style["hl"]
     paragraphs = text.split("\n") if kind == "outro" else [text]
+    fonts = get_fonts()
 
     # موضع الكلمة المميّزة (عشوائي لكن ثابت عبر محاولات تصغير الخط)
     hl_pos = None
@@ -615,25 +697,26 @@ def build_text_layer(text, kind, bg_path, fg_path, rng, style):
         flat = [(pi, wi) for pi, para in enumerate(paragraphs) for wi, _ in enumerate(para.split())]
         words_flat = [w for para in paragraphs for w in para.split()]
         if flat:
-            hl_pos = flat[pick_highlight_words(words_flat, rng)]
+            hl_pos = flat[pick_highlight_words(words_flat, rng, 3 if paragraph_is_rtl(text) else 4)]
 
     while True:
-        font = load_font(size)
-        space = max(font.getlength(" "), size * 0.25)
-        lines = []
+        space = max(fonts.font("a", size).getlength(" "), size * 0.25)
+        lines = []                                  # عناصرها: (وحدات السطر، هل الاتجاه RTL)
         for pi, para in enumerate(paragraphs):
+            rtl = paragraph_is_rtl(para)
             idx = hl_pos[1] if hl_pos and hl_pos[0] == pi else None
-            toks = make_tokens(para, kind, hl_color, idx)
+            toks = make_tokens(para, kind, hl_color, idx, rtl)
             for t in toks:
                 t["disp"] = shape(t["text"])
-                t["w"] = font.getlength(t["disp"])
-            lines += wrap_tokens(toks, space, max_w)
+                t["font"] = fonts.font(t["disp"], size)
+                t["w"] = t["font"].getlength(t["disp"])
+            lines += [(ln, rtl) for ln in wrap_tokens(toks, space, max_w)]
         line_h = int(size * LINE_SPACING)
         block_h = line_h * len(lines)
         if block_h <= MAX_BLOCK_H or size <= MIN_FONT_SIZE:
             break
         size -= 4
-    widest = max(sum(t["w"] for t in ln) + space * (len(ln) - 1) for ln in lines)
+    widest = max(sum(t["w"] for t in ln) + space * (len(ln) - 1) for ln, _ in lines)
 
     bar_extra = (BAR_GAP + BAR_HEIGHT) if kind == "hook" else 0
     full_h = block_h + bar_extra
@@ -677,16 +760,18 @@ def build_text_layer(text, kind, bg_path, fg_path, rng, style):
     td = ImageDraw.Draw(text_layer)
 
     y = top
-    for line in lines:
+    for line, rtl in lines:
         lw = sum(t["w"] for t in line) + space * (len(line) - 1)
-        x = (W + lw) / 2                      # الحافة اليمنى للسطر (RTL)
+        base = y + int(size * BASELINE_FRAC)       # خط الأساس: يوحّد المحاذاة بين الخطوط المختلفة
+        x = (W + lw) / 2 if rtl else (W - lw) / 2  # RTL: نبدأ من الحافة اليمنى
         for t in line:
-            x -= t["w"]
+            if rtl:
+                x -= t["w"]
             color = t["color"] or WHITE
-            sd.text((x + SHADOW_DX, y + SHADOW_DY), t["disp"], font=font, fill=255)
-            td.text((x, y), t["disp"], font=font, fill=color + (255,),
-                    stroke_width=STROKE, stroke_fill=(0, 0, 0, 255))
-            x -= space
+            sd.text((x + SHADOW_DX, base + SHADOW_DY), t["disp"], font=t["font"], fill=255, anchor="ls")
+            td.text((x, base), t["disp"], font=t["font"], fill=color + (255,),
+                    stroke_width=STROKE, stroke_fill=(0, 0, 0, 255), anchor="ls")
+            x = x - space if rtl else x + t["w"] + space
         y += line_h
 
     shadow_mask = shadow_mask.filter(ImageFilter.GaussianBlur(SHADOW_BLUR))
@@ -846,8 +931,17 @@ def pick_files(folder, exts):
     return sorted(p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in exts)
 
 
-def compose_final(base, total, dust, music, sfx, boundaries, out_path):
-    """يدمج: الغبار + الموسيقى + المؤثرات مع Ducking."""
+def audio_duration(path):
+    p = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                        "-of", "csv=p=0", str(path)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        return float(p.stdout.strip())
+    except ValueError:
+        return 0.0
+
+
+def compose_final(base, total, dust, music, sfx, boundaries, out_path, music_start=0.0):
+    """يدمج: الغبار + الموسيقى (من نقطة بداية عشوائية) + المؤثرات."""
     cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", base]
     n_in = 1
 
@@ -864,6 +958,8 @@ def compose_final(base, total, dust, music, sfx, boundaries, out_path):
     else:
         vparts.append("[0:v]format=yuv420p[vout]")
 
+    if music_start > 0:
+        cmd += ["-ss", f"{music_start:.3f}"]
     cmd += ["-stream_loop", "-1", "-t", f"{total:.3f}", "-i", music]
     m_idx = n_in
     n_in += 1
@@ -1197,8 +1293,7 @@ def main():
         fail("DELIVERY_MODE يجب أن يكون link أو file.")
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         fail("FFmpeg غير مثبّت.")
-    if not FONT_PATH.exists():
-        fail("الملف assets/font.ttf غير موجود (خط عربي مطلوب).")
+    get_fonts()
 
     idx = read_progress()
     log(f"▶ الصف الحالي (idx) = {idx}  → الفيديو رقم {idx + 1}")
@@ -1228,24 +1323,26 @@ def main():
             fail("يلزم PEXELS_API_KEY أو PIXABAY_API_KEY (أو كلاهما) لجلب مقاطع الفيديو.")
         log("⚠️ لا توجد مفاتيح Pexels/Pixabay — سيُستعاض عن المقاطع بصور وهمية (وضع التجربة).")
 
-    music_files = pick_files(MUSIC_DIR, {".mp3"})
+    rng = random.Random(RANDOM_SEED) if RANDOM_SEED else random.Random()
+    music_files = pick_files(MUSIC_DIR, AUDIO_EXTS)
     if not music_files:
-        fail("لا توجد ملفات .mp3 داخل مجلد music/.")
-    sfx_files = pick_files(SFX_DIR, {".mp3"})
+        fail("لا توجد ملفات موسيقى (mp3 أو wav أو m4a أو aac أو ogg أو flac) داخل مجلد music/.")
+    sfx_files = pick_files(SFX_DIR, AUDIO_EXTS)
     if not sfx_files:
-        log("⚠️ لا توجد مؤثرات في sfx/ — سيتم تخطي المؤثرات والـ Ducking.")
+        log("⚠️ لا توجد مؤثرات في sfx/ — سيتم تخطي المؤثرات.")
     dust = DUST_PATH if DUST_PATH.exists() else None
     if not dust:
         log("⚠️ assets/dust.mp4 غير موجود — سيتم تخطي طبقة الغبار.")
-    music = random.choice(music_files)
-    sfx = random.choice(sfx_files) if sfx_files else None
-    log(f"   الموسيقى: {music.name} | المؤثر: {sfx.name if sfx else '-'}")
+    # موسيقى عشوائية من الملفات المرفوعة، دون تكرار آخر مقطوعة استُخدمت إن وُجد غيرها
+    last_music = LAST_MUSIC_FILE.read_text(encoding="utf-8").strip() if LAST_MUSIC_FILE.exists() else ""
+    music = rng.choice([m for m in music_files if m.name != last_music] or music_files)
+    sfx = rng.choice(sfx_files) if sfx_files else None
+    log(f"   الموسيقى: {music.name} (من {len(music_files)} ملف) | المؤثر: {sfx.name if sfx else '-'}")
 
     shutil.rmtree(OUT_DIR, ignore_errors=True)
     WORK_DIR.mkdir(parents=True, exist_ok=True)
 
     # توقيت المشاهد وحركاتها وانتقالاتها (عشوائية) تُحدَّد أولاً لأن طول المقطع المطلوب يعتمد عليها
-    rng = random.Random(RANDOM_SEED) if RANDOM_SEED else random.Random()
     motion_names = pick_motions(len(scenes), rng)
     trans = pick_transitions(len(scenes) - 1, rng)
     text_fxs = pick_text_fx(len(scenes), rng)
@@ -1316,13 +1413,16 @@ def main():
         acc += f
         boundaries.append(acc / FPS)
     log(f"   المدة الكلية: {total:.2f}ث | لحظات الانتقال: {[round(b, 2) for b in boundaries]}")
+    music_dur = audio_duration(music)
+    music_start = rng.uniform(0, music_dur - total - 1.0) if music_dur > total + 2.0 else 0.0
+    log(f"   الموسيقى تبدأ من الثانية {music_start:.1f} (طول المقطوعة {music_dur:.0f}ث)")
 
     # 4) الدمج والصوت
     log("\n🎞️  الدمج النهائي (غبار + موسيقى + مؤثرات)...")
     base = WORK_DIR / "base.mp4"
     join_clips(clips, frames_list, trans, base)
     master = WORK_DIR / "master.mp4"
-    compose_final(base, total, dust, music, sfx, boundaries, master)
+    compose_final(base, total, dust, music, sfx, boundaries, master, music_start)
 
     # 5) ضبط الحجم ثم حقن الغلاف
     log("\n📦 ضبط الحجم وحقن الغلاف...")
@@ -1359,6 +1459,7 @@ def main():
             raise
         write_progress(idx + 1)
         append_used(finder.used_now)
+        LAST_MUSIC_FILE.write_text(music.name, encoding="utf-8")
         log("\n🧹 حذف الفيديوهات المنتهية من GitHub...")
         cleanup_old_releases(pub["repo"], pub["headers"], grace_hours=RUN_CLEANUP_GRACE_HOURS)
     else:
@@ -1366,6 +1467,7 @@ def main():
         send_to_make(final_video, final_cover, caption, video_id)
         write_progress(idx + 1)
         append_used(finder.used_now)
+        LAST_MUSIC_FILE.write_text(music.name, encoding="utf-8")
 
     log(f"\n✅ تم. progress.txt = {idx + 1}")
 
