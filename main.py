@@ -4,7 +4,7 @@
 أتمتة إنتاج ريلز علم النفس (1080x1920) ونشرها عبر Make.com
 
 الخطوات:
-  1. قراءة رقم الصف من progress.txt وسحب الصف من الجدول الموحّد tables/master.xlsx أو .csv.
+  1. قراءة رقم الصف من state/<TABLE>/progress.txt وسحب الصف من الجدول tables/<TABLE>.xlsx أو .csv.
   2. المشهد الأول: صورة من Cloudflare Workers AI (flux-1-schnell). بقية المشاهد والختام: مقاطع
      من Pexels/Pixabay بكلمات الجدول (ثم كلمات عامة)، تُقصّ 9:16 وتُسرَّع وتُلوَّن.
   3. بناء طبقة نص شفافة مستقلة لكل مشهد (PNG RGBA).
@@ -13,6 +13,7 @@
   6. تحديث progress.txt بعد نجاح الإرسال فقط.
 
 متغيرات البيئة:
+  TABLE                 اسم الجدول (الافتراضي master) ← tables/<TABLE>.xlsx أو .csv، وحالته في state/<TABLE>/
   CF_ACCOUNT_ID, CF_API_TOKEN, MAKE_WEBHOOK_URL   (من GitHub Secrets)
   PEXELS_API_KEY, PIXABAY_API_KEY   (مفتاح واحد على الأقل لجلب مقاطع الفيديو)
   APPEND_CREDITS=1      (اختياري) يضيف أسماء المصوّرين إلى نهاية الوصف
@@ -68,11 +69,15 @@ MUSIC_DIR = ROOT / "music"
 SFX_DIR = ROOT / "sfx"
 OUT_DIR = ROOT / "output"
 WORK_DIR = OUT_DIR / "work"
-PROGRESS_FILE = ROOT / "progress.txt"
+TABLE = os.getenv("TABLE", "master").strip() or "master"   # عدة جداول في مشروع واحد: لكل جدول حالته
+if not re.fullmatch(r"[A-Za-z0-9_-]+", TABLE):
+    sys.exit(f"\n❌ اسم الجدول «{TABLE}» غير صالح: استعمل أحرفاً لاتينية وأرقاماً و - و _ فقط.")
+STATE_DIR = ROOT / "state" / TABLE     # progress.txt و used_clips.txt و last_music.txt لهذا الجدول
+PROGRESS_FILE = STATE_DIR / "progress.txt"
 
 FONTS_DIR = ASSETS_DIR / "fonts"    # كل الخطوط هنا؛ يُختار لكل كلمة أول خط يغطي أحرفها (بترتيب اسم الملف)
 LEGACY_FONT = ASSETS_DIR / "font.ttf"   # (قديم) يُستعمل كآخر احتياط إن وُجد
-LAST_MUSIC_FILE = ROOT / "last_music.txt"   # آخر مقطوعة استُخدمت (كي لا تتكرر في فيديوهين متتاليين)
+LAST_MUSIC_FILE = STATE_DIR / "last_music.txt"   # آخر مقطوعة استُخدمت (كي لا تتكرر في فيديوهين متتاليين)
 AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac"}
 DUST_PATH = ASSETS_DIR / "dust.mp4"
 
@@ -191,7 +196,7 @@ VBG_W, VBG_H = W * 3 // 2, H * 3 // 2   # دقة العمل قبل التحري�
 # فلتر الألوان الموحّد (داكن بارد): تباين أعلى، تشبّع أقل، ميل خفيف للأزرق
 GRADE = ("eq=contrast=1.12:saturation=0.82:gamma=0.96:brightness=-0.02,"
          "colorbalance=rs=-0.03:bs=0.06:rm=-0.02:bm=0.04:bh=0.03")
-HISTORY_FILE = ROOT / "used_clips.txt"   # مقاطع استُخدمت سابقاً (يُحفظ مع progress.txt)
+HISTORY_FILE = STATE_DIR / "used_clips.txt"   # مقاطع استُخدمت سابقاً (يُحفظ مع progress.txt)
 APPEND_CREDITS = os.getenv("APPEND_CREDITS", "").strip() in ("1", "true", "yes")
 
 # --- الغبار ---
@@ -244,6 +249,13 @@ def log(msg=""):
     print(msg, flush=True)
 
 
+def webhook_missing_msg():
+    secret = "MAKE_WEBHOOK_URL_" + re.sub(r"[^A-Za-z0-9]", "_", TABLE).upper()
+    return (f"رابط Make الخاص بالجدول «{TABLE}» غير مضبوط. أضف السر {secret} في GitHub "
+            "(Settings → Secrets and variables → Actions). لا يوجد رابط بديل عام عمداً كي لا يُنشر "
+            "محتوى جدول على سيناريو جدول آخر.")
+
+
 def fail(msg):
     log(f"\n❌ {msg}")
     sys.exit(1)
@@ -260,6 +272,7 @@ def read_progress():
 
 
 def write_progress(value):
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
     PROGRESS_FILE.write_text(str(value), encoding="utf-8")
 
 
@@ -353,6 +366,11 @@ def get_row(df, idx):
     return {"caption": cell(COL_CAPTION), "video_id": video_id, "scenes": scenes}
 
 
+def write_last_music(name):
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    LAST_MUSIC_FILE.write_text(name, encoding="utf-8")
+
+
 def read_used():
     if not HISTORY_FILE.exists():
         return set()
@@ -362,6 +380,7 @@ def read_used():
 def append_used(keys):
     if not keys:
         return
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
     with open(HISTORY_FILE, "a", encoding="utf-8") as f:
         for k in sorted(keys):
             f.write(k + "\n")
@@ -585,6 +604,35 @@ def make_tokens(text, kind, hl_color=None, hl_index=None, rtl=True):
     return tokens
 
 
+def split_overwide(tokens, max_w, fonts, size):
+    """كلمة أعرض من عرض النص (مثل الكلمات الألمانية المركّبة الطويلة): تُقسَّم بشرطة كحل أخير."""
+    out = []
+    for t in tokens:
+        if t["w"] <= max_w:
+            out.append(t)
+            continue
+        chunks, cur = [], ""
+        for ch in t["text"]:
+            trial = cur + ch + "-"
+            if cur and fonts.font(trial, size).getlength(trial) > max_w:
+                chunks.append(cur + "-")
+                cur = ch
+            else:
+                cur += ch
+        chunks.append(cur)
+        # توزيع متوازن: نفس عدد القطع لكن بأطوال متقاربة (بدل ترك حرف وحيد في الآخر)
+        k, text = len(chunks), t["text"]
+        step = -(-len(text) // k)
+        even = [text[i * step:(i + 1) * step] for i in range(k)]
+        even = [c + "-" for c in even[:-1]] + even[-1:]
+        if all(fonts.font(c, size).getlength(c) <= max_w for c in even):
+            chunks = even
+        for c in chunks:
+            font = fonts.font(c, size)
+            out.append({**t, "text": c, "disp": c, "font": font, "w": font.getlength(c)})
+    return out
+
+
 def wrap_tokens(tokens, space, max_w):
     lines, cur, cur_w = [], [], 0.0
     for t in tokens:
@@ -699,9 +747,11 @@ def build_text_layer(text, kind, bg_path, fg_path, rng, style):
         if flat:
             hl_pos = flat[pick_highlight_words(words_flat, rng, 3 if paragraph_is_rtl(text) else 4)]
 
+    floor = max(MIN_FONT_SIZE, int(size * 0.8))     # أقل حجم نقبله لإبقاء كلمة طويلة سليمة
     while True:
         space = max(fonts.font("a", size).getlength(" "), size * 0.25)
         lines = []                                  # عناصرها: (وحدات السطر، هل الاتجاه RTL)
+        overwide = False
         for pi, para in enumerate(paragraphs):
             rtl = paragraph_is_rtl(para)
             idx = hl_pos[1] if hl_pos and hl_pos[0] == pi else None
@@ -710,7 +760,15 @@ def build_text_layer(text, kind, bg_path, fg_path, rng, style):
                 t["disp"] = shape(t["text"])
                 t["font"] = fonts.font(t["disp"], size)
                 t["w"] = t["font"].getlength(t["disp"])
+            if any(t["w"] > max_w for t in toks):
+                if size > floor:
+                    overwide = True                 # نصغّر الخط قليلاً أولاً
+                elif not rtl:
+                    toks = split_overwide(toks, max_w, fonts, size)
             lines += [(ln, rtl) for ln in wrap_tokens(toks, space, max_w)]
+        if overwide:
+            size -= 4
+            continue
         line_h = int(size * LINE_SPACING)
         block_h = line_h * len(lines)
         if block_h <= MAX_BLOCK_H or size <= MIN_FONT_SIZE:
@@ -1098,7 +1156,7 @@ def attach_cover(video, cover, out_path):
 def send_to_make(video_path, cover_path, caption, video_id):
     url = os.getenv("MAKE_WEBHOOK_URL", "").strip()
     if not url:
-        fail("المتغير MAKE_WEBHOOK_URL مطلوب.")
+        fail(webhook_missing_msg())
     total = video_path.stat().st_size + (cover_path.stat().st_size if SEND_COVER else 0)
     log(f"   حجم الإرسال التقريبي: {total / 1e6:.2f}MB (الغلاف مدموج داخل الفيديو"
         f"{' + مرسل منفصلاً' if SEND_COVER else ''})")
@@ -1110,7 +1168,7 @@ def send_to_make(video_path, cover_path, caption, video_id):
                 files = {"video": (f"reel_{video_id}.mp4", fv, "video/mp4")}
                 if SEND_COVER:
                     files["cover"] = (f"cover_{video_id}.jpg", fc, "image/jpeg")
-                data = {"caption": caption, "video_id": str(video_id)}
+                data = {"caption": caption, "video_id": str(video_id), "table": TABLE}
                 r = requests.post(url, files=files, data=data, timeout=300)
             if 200 <= r.status_code < 300:
                 log(f"   ✅ Make.com ردّ: {r.status_code} {r.text[:80]!r}")
@@ -1216,9 +1274,9 @@ def cleanup_old_releases(repo, headers, grace_hours=0.0, strict=False):
 
 def publish_to_github(video_path, cover_path, video_id):
     repo, headers = gh_settings()
-    tag = f"{RELEASE_PREFIX}{video_id}-{datetime.now(timezone.utc):%Y%m%d-%H%M%S}"
+    tag = f"{RELEASE_PREFIX}{TABLE}-{video_id}-{datetime.now(timezone.utc):%Y%m%d-%H%M%S}"
     r = requests.post(f"{GITHUB_API}/repos/{repo}/releases", headers=headers, timeout=60, json={
-        "tag_name": tag, "name": f"Reel {video_id}", "draft": False, "prerelease": False,
+        "tag_name": tag, "name": f"Reel {TABLE} {video_id}", "draft": False, "prerelease": False,
         "body": f"تُحذف تلقائياً بعد {RETENTION_HOURS:g} ساعة.",
     })
     if r.status_code != 201:
@@ -1258,9 +1316,9 @@ def publish_to_github(video_path, cover_path, video_id):
 def send_link_to_make(video_url, cover_url, caption, video_id):
     url = os.getenv("MAKE_WEBHOOK_URL", "").strip()
     if not url:
-        fail("المتغير MAKE_WEBHOOK_URL مطلوب.")
+        fail(webhook_missing_msg())
     expires = (datetime.now(timezone.utc) + timedelta(hours=RETENTION_HOURS)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    payload = {"video_url": video_url, "caption": caption, "video_id": int(video_id),
+    payload = {"video_url": video_url, "caption": caption, "video_id": int(video_id), "table": TABLE,
                "expires_at": expires}
     if cover_url:
         payload["cover_url"] = cover_url
@@ -1296,9 +1354,9 @@ def main():
     get_fonts()
 
     idx = read_progress()
-    log(f"▶ الصف الحالي (idx) = {idx}  → الفيديو رقم {idx + 1}")
+    log(f"▶ الجدول: {TABLE} | الصف الحالي (idx) = {idx}  → الفيديو رقم {idx + 1}")
 
-    df = load_table("master")
+    df = load_table(TABLE)
     if idx >= len(df):
         log(f"✅ انتهت كل الفيديوهات ({len(df)} صف). أضف صفوفاً جديدة أو صفّر progress.txt.")
         return
@@ -1312,7 +1370,7 @@ def main():
     link_mode = DELIVERY_MODE == "link"
     if not NO_UPLOAD:
         if not os.getenv("MAKE_WEBHOOK_URL", "").strip():
-            fail("المتغير MAKE_WEBHOOK_URL مطلوب.")
+            fail(webhook_missing_msg())
         if link_mode:
             gh_repo, gh_headers = gh_settings()
             ensure_public_repo(gh_repo, gh_headers)
@@ -1369,8 +1427,10 @@ def main():
 
     # 2) بقية المشاهد والختام: مقاطع من Pexels/Pixabay
     log("\n🎞️  جلب مقاطع الفيديو (Pexels / Pixabay)...")
-    finder = stock.StockFinder(log, read_used(), rng, WORK_DIR,
-                               stock.load_generic_keywords(TABLES_DIR / "generic_keywords.txt"))
+    generic_file = TABLES_DIR / f"{TABLE}_generic_keywords.txt"       # كلمات عامة خاصة بهذا الجدول (اختياري)
+    if not generic_file.exists():
+        generic_file = TABLES_DIR / "generic_keywords.txt"
+    finder = stock.StockFinder(log, read_used(), rng, WORK_DIR, stock.load_generic_keywords(generic_file))
     for k in range(1, len(scenes)):
         sc = scenes[k]
         need = (nominal[k] + extra[k]) / FPS * CLIP_SPEED + CLIP_MARGIN   # ثوانٍ من المقطع الأصلي
@@ -1459,7 +1519,7 @@ def main():
             raise
         write_progress(idx + 1)
         append_used(finder.used_now)
-        LAST_MUSIC_FILE.write_text(music.name, encoding="utf-8")
+        write_last_music(music.name)
         log("\n🧹 حذف الفيديوهات المنتهية من GitHub...")
         cleanup_old_releases(pub["repo"], pub["headers"], grace_hours=RUN_CLEANUP_GRACE_HOURS)
     else:
@@ -1467,7 +1527,7 @@ def main():
         send_to_make(final_video, final_cover, caption, video_id)
         write_progress(idx + 1)
         append_used(finder.used_now)
-        LAST_MUSIC_FILE.write_text(music.name, encoding="utf-8")
+        write_last_music(music.name)
 
     log(f"\n✅ تم. progress.txt = {idx + 1}")
 
