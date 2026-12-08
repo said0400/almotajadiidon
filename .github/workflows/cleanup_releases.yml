@@ -1,0 +1,34 @@
+name: Cleanup Old Reels
+
+# يحذف فيديوهات GitHub Releases (الوسوم التي تبدأ بـ reel-) التي مضى عليها 24 ساعة.
+# التشغيل يدوي فقط؛ شغّله من cron job خارجي كل ساعة مثلاً إن أردت حذفاً دقيقاً،
+# وإلا فيُنظَّف المنتهي تلقائياً في نهاية كل تشغيل ناجح لـ Generate Reel.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Delete expired reels
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASES_REPO: ${{ secrets.RELEASES_REPO }}
+          RELEASES_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+        run: python main.py --cleanup

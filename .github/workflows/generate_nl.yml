@@ -1,0 +1,92 @@
+name: Generate Reel — nl
+
+# الجدول: tables/nl.xlsx (أو .csv) — وحالته (التقدم، المقاطع المستخدمة، آخر موسيقى) في state/nl/
+# التشغيل يدوي فقط (workflow_dispatch): من تبويب Actions أو من cron job خارجي عبر GitHub API.
+# هذا الملف أُنشئ بالأمر: python tools/new_table.py nl
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "تجربة: يولّد الفيديو بدون رفع ولا إرسال إلى Make ودون تحديث التقدم"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+# كل جدول يعمل مستقلاً عن الجداول الأخرى؛ وتشغيلان لنفس الجدول لا يتداخلان
+concurrency:
+  group: generate-nl
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Generate and publish reel
+        env:
+          TABLE: "nl"
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          # مفتاح واحد على الأقل لجلب مقاطع الفيديو (الأفضل الاثنان)
+          PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
+          PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
+          # رابط Webhook سيناريو Make الخاص بهذا الجدول فقط (بلا رابط بديل عام عمداً)
+          MAKE_WEBHOOK_URL: ${{ secrets.MAKE_WEBHOOK_URL_NL }}
+          # رفع الفيديو إلى GitHub Releases (يُحذف بعد 24 ساعة) وإرسال رابطه إلى Make
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # اختياري: مستودع عام منفصل للفيديوهات (اتركهما غير معرّفين لاستخدام مستودع المشروع)
+          RELEASES_REPO: ${{ secrets.RELEASES_REPO }}
+          RELEASES_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+          NO_UPLOAD: ${{ github.event.inputs.dry_run == 'true' && '1' || '' }}
+        run: python main.py
+
+      - name: Commit state
+        if: ${{ success() && github.event.inputs.dry_run != 'true' }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          mkdir -p state/nl
+          git add state/nl
+          if git diff --cached --quiet; then
+            echo "لا تغيير في الحالة"
+          else
+            git commit -m "chore: update state/nl"
+            ok=0
+            for i in 1 2 3 4 5; do
+              if git pull --rebase && git push; then ok=1; break; fi
+              echo "تعذّر الدفع (محاولة $i) — إعادة بعد قليل"
+              sleep $((i * 5))
+            done
+            [ "$ok" = 1 ]
+          fi
+
+      - name: Upload video artifact (للتجربة أو عند الفشل)
+        if: ${{ failure() || github.event.inputs.dry_run == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reel-output-nl
+          path: |
+            output/*.mp4
+            output/*.jpg
+          retention-days: 3
+          if-no-files-found: ignore
