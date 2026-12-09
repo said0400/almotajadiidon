@@ -65,12 +65,12 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          mkdir -p state/en
-          git add state/en
+          mkdir -p state/en library
+          git add state/en library
           if git diff --cached --quiet; then
             echo "لا تغيير في الحالة"
           else
-            git commit -m "chore: update state/en"
+            git commit -m "chore: update state/en and image library"
             ok=0
             for i in 1 2 3 4 5; do
               if git pull --rebase && git push; then ok=1; break; fi
