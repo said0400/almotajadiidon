@@ -17,6 +17,8 @@
   CF_ACCOUNT_ID, CF_API_TOKEN, MAKE_WEBHOOK_URL   (من GitHub Secrets)
   PEXELS_API_KEY, PIXABAY_API_KEY   (مفتاح واحد على الأقل لجلب مقاطع الفيديو)
   APPEND_CREDITS=1      (اختياري) يضيف أسماء المصوّرين إلى نهاية الوصف
+  CF_MODEL, CF_STEPS    (اختياري) نموذج الصور وخطواته؛ الافتراضي flux-1-schnell بـ4 خطوات (الأرخص)
+  LIBRARY_MAX           (اختياري) أقصى عدد صور في مكتبة الصور الاحتياطية library/ (الافتراضي 150)
   DELIVERY_MODE         link (الافتراضي: رابط عبر GitHub Releases) | file (إرسال الملف نفسه إلى Make)
   RETENTION_HOURS       مدة بقاء الفيديو على GitHub بالساعات (الافتراضي 24)
   LINK_TARGET_MB        الحجم المفضّل للفيديو في وضع الرابط (الافتراضي 3 ميجابايت)
@@ -236,7 +238,16 @@ RELEASE_PREFIX = "reel-"            # لا يُحذف إلا ما تبدأ وس�
 GITHUB_API = os.getenv("GITHUB_API_URL", "https://api.github.com").rstrip("/")
 
 PROMPT_SUFFIX = ", vertical 9:16 aspect ratio, cinematic lighting, ultra detailed, no text, no watermark"
-CF_MODEL = "@cf/black-forest-labs/flux-1-schnell"
+# نموذج الصور: FLUX.1 schnell هو الأرخص في كتالوج Cloudflare (نحو 0.0006$ للصورة بـ4 خطوات)
+# ويقع الاستعمال اليومي المعتاد (بضع صور) ضمن الحصة المجانية 10,000 neuron يومياً.
+CF_MODEL = os.getenv("CF_MODEL", "@cf/black-forest-labs/flux-1-schnell").strip()
+CF_STEPS = max(1, min(8, int(os.getenv("CF_STEPS", "4"))))      # 4 = الافتراضي للنموذج، 8 = الحد الأقصى
+CF_API_BASE = os.getenv("CF_API_BASE", "https://api.cloudflare.com/client/v4").rstrip("/")
+
+# --- مكتبة الصور الاحتياطية: كل صورة مشهد أول نجح توليدها تُحفظ هنا، وتُستعمل عند فشل Cloudflare ---
+LIBRARY_DIR = ROOT / "library"
+LIBRARY_MAX = int(os.getenv("LIBRARY_MAX", "150"))
+LIBRARY_W, LIBRARY_H = 576, 1024    # الجزء 9:16 الذي يُستعمل فعلاً من صورة 1024×1024 (بلا فقد جودة)
 
 MOCK_IMAGES = os.getenv("MOCK_IMAGES", "").strip() in ("1", "true", "yes")
 NO_UPLOAD = os.getenv("NO_UPLOAD", "").strip() in ("1", "true", "yes")
@@ -410,18 +421,19 @@ def mock_image(n, out_path):
 
 
 def generate_image(prompt, out_path):
+    """يولّد صورة عبر Cloudflare ويحفظها في out_path. يرفع RuntimeError عند الفشل ليُستعمل البديل."""
     account = os.getenv("CF_ACCOUNT_ID", "").strip()
     token = os.getenv("CF_API_TOKEN", "").strip()
     if not account or not token:
-        fail("المتغيران CF_ACCOUNT_ID و CF_API_TOKEN مطلوبان.")
-    url = f"https://api.cloudflare.com/client/v4/accounts/{account}/ai/run/{CF_MODEL}"
+        raise RuntimeError("المتغيران CF_ACCOUNT_ID و CF_API_TOKEN غير مضبوطين")
+    url = f"{CF_API_BASE}/accounts/{account}/ai/run/{CF_MODEL}"
     max_base = 2048 - len(PROMPT_SUFFIX)
     full_prompt = prompt[:max_base] + PROMPT_SUFFIX
     headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
-    payload = {"prompt": full_prompt, "steps": 8}
+    payload = {"prompt": full_prompt, "steps": CF_STEPS}
 
     last = ""
-    for attempt in range(1, 5):
+    for attempt in range(1, 4):
         try:
             r = requests.post(url, headers=headers, json=payload, timeout=180)
             if r.status_code == 200:
@@ -435,21 +447,90 @@ def generate_image(prompt, out_path):
                 return
             last = f"HTTP {r.status_code}: {r.text[:300]}"
             if r.status_code not in (429, 500, 502, 503, 504):
-                break
+                break                                   # خطأ دائم (مفتاح خاطئ، طلب مرفوض...)
         except (requests.RequestException, RuntimeError, ValueError) as e:
             last = str(e)
-        wait = 5 * attempt
-        log(f"   ⚠️ محاولة {attempt} فشلت ({last[:120]}) — إعادة بعد {wait}ث")
-        time.sleep(wait)
-    fail(f"فشل توليد الصورة عبر Cloudflare: {last}")
+        if attempt < 3:
+            wait = 4 * attempt
+            log(f"   ⚠️ محاولة {attempt} فشلت ({last[:120]}) — إعادة بعد {wait}ث")
+            time.sleep(wait)
+    raise RuntimeError(last)
 
 
-def ai_image(prompt, n, out_path):
-    """صورة ذكاء اصطناعي (أو صورة وهمية في وضع التجربة)."""
+def procedural_image(seed_text, out_path):
+    """آخر ضمان: خلفية داكنة غامضة (تدرج + إضاءة ضبابية) تُولَّد محلياً بلا أي خدمة."""
+    rnd = random.Random(seed_text)
+    w = h = 1024
+    top, bottom = rnd.choice([((14, 16, 44), (60, 24, 70)), ((8, 22, 40), (24, 70, 92)),
+                              ((20, 12, 34), (88, 34, 50)), ((10, 14, 30), (30, 52, 90))])
+    img = Image.composite(Image.new("RGB", (w, h), bottom), Image.new("RGB", (w, h), top),
+                          Image.linear_gradient("L").resize((w, h)))
+    glow = Image.new("RGB", (w, h), (0, 0, 0))
+    gd = ImageDraw.Draw(glow)
+    for _ in range(26):
+        r = rnd.randint(30, 130)
+        x, y = rnd.randint(0, w), rnd.randint(0, h)
+        col = tuple(rnd.randint(60, 200) // 3 for _ in range(3))
+        gd.ellipse((x - r, y - r, x + r, y + r), fill=col)
+    img = ImageChops.add(img, glow.filter(ImageFilter.GaussianBlur(22)))
+    img.save(out_path, "JPEG", quality=92)
+
+
+def _prompt_words(text):
+    return set(re.findall(r"[a-z]{3,}", (text or "").lower()))
+
+
+def pick_library_image(prompt, rng):
+    """يختار من المكتبة صورة قريبة من البرومبت (تقاطع الكلمات) عشوائياً بين أفضل 5."""
+    files = sorted(LIBRARY_DIR.glob("*.jpg")) if LIBRARY_DIR.exists() else []
+    if not files:
+        return None
+    want = _prompt_words(prompt)
+    scored = []
+    for f in files:
+        side = f.with_suffix(".txt")
+        have = _prompt_words(side.read_text(encoding="utf-8") if side.exists() else "")
+        scored.append((len(want & have) / (len(want | have) or 1), f))
+    scored.sort(key=lambda x: -x[0])
+    return rng.choice([f for _, f in scored[:5]])
+
+
+def trim_library():
+    """يُبقي أحدث LIBRARY_MAX صورة (الاسم يبدأ بالتاريخ فالترتيب الأبجدي = الزمني)."""
+    files = sorted(LIBRARY_DIR.glob("*.jpg"))
+    for f in files[:max(0, len(files) - LIBRARY_MAX)]:
+        f.unlink(missing_ok=True)
+        f.with_suffix(".txt").unlink(missing_ok=True)
+
+
+def save_to_library(img, prompt, video_id):
+    LIBRARY_DIR.mkdir(parents=True, exist_ok=True)
+    name = f"{datetime.now(timezone.utc):%Y%m%d-%H%M%S}-{TABLE}-{video_id}"
+    cover_fit(img, LIBRARY_W, LIBRARY_H).save(LIBRARY_DIR / f"{name}.jpg", "JPEG", quality=88, optimize=True)
+    (LIBRARY_DIR / f"{name}.txt").write_text((prompt or "")[:400], encoding="utf-8")
+    trim_library()
+    return name
+
+
+def ai_image(prompt, n, out_path, rng):
+    """يرجع مصدر الصورة: cloudflare | mock | library | procedural.
+    عند فشل Cloudflare: صورة من الصور التي أنشأها المشروع سابقاً (library/)، وإلا خلفية مولّدة محلياً."""
     if MOCK_IMAGES:
         mock_image(n, out_path)
-    else:
+        return "mock"
+    try:
         generate_image(prompt, out_path)
+        return "cloudflare"
+    except RuntimeError as e:
+        log(f"   ⚠️ فشل توليد الصورة عبر Cloudflare ({str(e)[:160]})")
+    pick = pick_library_image(prompt, rng)
+    if pick:
+        shutil.copy(pick, out_path)
+        log(f"   ♻️  استُعملت صورة من مكتبة الصور السابقة: {pick.name}")
+        return "library"
+    procedural_image(prompt or str(n), out_path)
+    log("   ♻️  لا توجد صور سابقة بعد — خلفية داكنة مولّدة محلياً")
+    return "procedural"
 
 
 def prepare_bg(img, out_path):
@@ -1415,7 +1496,7 @@ def main():
     # 1) المشهد الأول: صورة ذكاء اصطناعي (خلفية المشهد + الغلاف)
     log("\n🖼️  توليد صورة المشهد الأول...")
     raw_path = WORK_DIR / "raw_0.img"
-    ai_image(scenes[0]["prompt"], 1, raw_path)
+    hook_source = ai_image(scenes[0]["prompt"], 1, raw_path, rng)
     raw_first = Image.open(raw_path).convert("RGB")
     sources = [{"kind": "image", "path": prepare_bg(raw_first, WORK_DIR / "bg_0.jpg")}]
 
@@ -1442,7 +1523,7 @@ def main():
         kw = stock.parse_keywords(sc.get("keywords"))
         fallback_prompt = (kw[0] if kw else "dark mysterious atmosphere") + ", dark moody cinematic"
         raw = WORK_DIR / f"raw_{k}.img"
-        ai_image(fallback_prompt, k + 1, raw)
+        ai_image(fallback_prompt, k + 1, raw, rng)
         sources.append({"kind": "image",
                         "path": prepare_bg(Image.open(raw).convert("RGB"), WORK_DIR / f"bg_{k}.jpg")})
 
@@ -1498,6 +1579,16 @@ def main():
     shutil.copy(cover_path, final_cover)
     log(f"   الناتج: {final_video.name} ({final_video.stat().st_size / 1e6:.2f}MB)")
 
+    def _save_hook_to_library():
+        """بعد نجاح النشر فقط: تُحفظ صورة المشهد الأول في المكتبة إن كانت من Cloudflare فعلاً."""
+        if hook_source != "cloudflare":
+            return
+        try:
+            name = save_to_library(raw_first, scenes[0]["prompt"], video_id)
+            log(f"   📚 حُفظت الصورة في المكتبة: {name} ({len(list(LIBRARY_DIR.glob('*.jpg')))} صورة)")
+        except OSError as e:
+            log(f"   ⚠️ تعذّر الحفظ في المكتبة (غير حرج): {e}")
+
     # 6) التسليم إلى Make
     if NO_UPLOAD:
         log("\n⏭️  NO_UPLOAD مفعّل: لا رفع ولا إرسال ولا تحديث للتقدم.")
@@ -1520,6 +1611,7 @@ def main():
         write_progress(idx + 1)
         append_used(finder.used_now)
         write_last_music(music.name)
+        _save_hook_to_library()
         log("\n🧹 حذف الفيديوهات المنتهية من GitHub...")
         cleanup_old_releases(pub["repo"], pub["headers"], grace_hours=RUN_CLEANUP_GRACE_HOURS)
     else:
@@ -1528,6 +1620,7 @@ def main():
         write_progress(idx + 1)
         append_used(finder.used_now)
         write_last_music(music.name)
+        _save_hook_to_library()
 
     log(f"\n✅ تم. progress.txt = {idx + 1}")
 
