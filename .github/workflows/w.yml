@@ -12,7 +12,7 @@ jobs:
 
       - name: Generate, Upload, and Send URL to Make
         env:
-          MAKE_WEBHOOK_URL_ES: ${{ secrets.MAKE_WEBHOOK_URL_ES }}
+          MAKE_WEBHOOK_URL_FR: ${{ secrets.MAKE_WEBHOOK_URL_FR }}
         run: |
           # 1. توليد الفيديو وصورة الغلاف
           ffmpeg -f lavfi -i color=c=black:s=1080x1920:d=2 -c:v libx264 -pix_fmt yuv420p test_video.mp4
@@ -27,7 +27,7 @@ jobs:
           COVER_URL=$(echo "$COVER_RES" | jq -r '.data.url' | sed 's|tmpfiles.org/|tmpfiles.org/dl/|')
 
           # 4. إرسال الروابط والنصوص فقط إلى Make Webhook (استهلاك ~0 MB)
-          curl -X POST "$MAKE_WEBHOOK_URL_ES" \
+          curl -X POST "$MAKE_WEBHOOK_URL_FR" \
             -H "Content-Type: application/json" \
             -d "{
               \"video_url\": \"$VIDEO_URL\",
